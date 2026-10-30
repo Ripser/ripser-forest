@@ -1092,6 +1092,75 @@ struct Engine {
         bool operator()(const HeapEntry& a, const HeapEntry& b) const { return key_less(b.K, b.C, a.K, a.C); }
     };
 
+    // Priority queue of stream heads: a radix heap on the rank K, since within a
+    // column keys are never pushed below the last popped key. Bucket i > 0 holds
+    // keys whose highest bit differing from the base `last` is bit i - 1; bucket
+    // 0 holds keys equal to it, as a binary heap on the CNS index. Peeking can
+    // raise the base above the last popped key; keys pushed below the base go to
+    // the small binary heap `low`, which then holds the minimum.
+    struct RadixHeap {
+        std::vector<HeapEntry> b[33];
+        std::vector<HeapEntry> low;
+        rank_t last = 0;
+        size_t sz = 0;
+        static inline int bucket(rank_t k, rank_t last) {
+            return k == last ? 0 : 32 - __builtin_clz((uint32_t)(k ^ last));
+        }
+        void clear() {
+            for (int i = 0; i < 33; ++i) b[i].clear();
+            low.clear();
+            last = 0;
+            sz = 0;
+        }
+        bool empty() const { return sz == 0; }
+        size_t size() const { return sz; }
+        void push(const HeapEntry& e) {
+            if (e.K < last) {
+                low.push_back(e);
+                std::push_heap(low.begin(), low.end(), HeapCmp());
+                ++sz;
+                return;
+            }
+            const int i = bucket(e.K, last);
+            b[i].push_back(e);
+            if (!i) std::push_heap(b[0].begin(), b[0].end(), HeapCmp());
+            ++sz;
+        }
+        // the minimal entry (non-empty heap)
+        const HeapEntry& top() {
+            if (!low.empty()) return low.front();
+            if (b[0].empty()) {
+                int i = 1;
+                while (b[i].empty()) ++i;
+                rank_t m = b[i][0].K;
+                for (const HeapEntry& e : b[i]) m = std::min(m, e.K);
+                last = m;
+                for (const HeapEntry& e : b[i]) {
+                    const int j = bucket(e.K, last);
+                    b[j].push_back(e);
+                }
+                b[i].clear();
+                std::make_heap(b[0].begin(), b[0].end(), HeapCmp());
+            }
+            return b[0].front();
+        }
+        int pop() {
+            if (!low.empty()) {
+                std::pop_heap(low.begin(), low.end(), HeapCmp());
+                const int id = low.back().id;
+                low.pop_back();
+                --sz;
+                return id;
+            }
+            top();
+            std::pop_heap(b[0].begin(), b[0].end(), HeapCmp());
+            const int id = b[0].back().id;
+            b[0].pop_back();
+            --sz;
+            return id;
+        }
+    };
+
     // ------------------------------------------------------------------
     // Reduction of one dimension
     // ------------------------------------------------------------------
@@ -1146,17 +1215,9 @@ struct Engine {
         std::vector<rank_t> v_rank;
         std::vector<int32_t> col_vstart(1, 0);  // stored column c: simplices [col_vstart[c], col_vstart[c+1])
         pivots.init(ncols);
-        std::vector<HeapEntry> heap;
-        auto hpush = [&](int id) {
-            heap.push_back({pool[id].hK, id, pool[id].hC});
-            std::push_heap(heap.begin(), heap.end(), HeapCmp());
-        };
-        auto hpop = [&]() {
-            std::pop_heap(heap.begin(), heap.end(), HeapCmp());
-            const int id = heap.back().id;
-            heap.pop_back();
-            return id;
-        };
+        RadixHeap heap;
+        auto hpush = [&](int id) { heap.push({pool[id].hK, id, pool[id].hC}); };
+        auto hpop = [&]() { return heap.pop(); };
         std::vector<std::pair<index_t, uint32_t>> vlist;  // (cns, position in vbuf)
         std::vector<int32_t> vbuf;
         std::vector<rank_t> vbufr;
@@ -1194,7 +1255,7 @@ struct Engine {
                     Stream& h = pool[s0];
                     if (h.hC < 0) {
                         // lower bound: walk only as far as the next stream requires
-                        const rank_t bound = heap.empty() ? RINF - 1 : heap.front().K;
+                        const rank_t bound = heap.empty() ? RINF - 1 : heap.top().K;
                         refine(h, bound);
 #ifndef NDEBUG
                         dbg_head(s0);
@@ -1225,7 +1286,7 @@ struct Engine {
                     dbg_head(s0);
 #endif
                     if (h.hK != RINF) hpush(s0);
-                    while (!heap.empty() && heap.front().K == pK && heap.front().C == pC) {
+                    while (!heap.empty() && heap.top().K == pK && heap.top().C == pC) {
                         const int s1 = hpop();
                         parity ^= 1;
                         WORK(heads);
