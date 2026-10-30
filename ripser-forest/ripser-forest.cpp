@@ -19,7 +19,18 @@
  contain only upper and critical cofacets: a lower cell is positive, so it can
  never be the pivot of a working coboundary, and dropping it from every
  coboundary leaves every pivot unchanged. An upper pivot is eliminated by
- adding the coboundary of its apparent facet, as in Ripser.
+ adding the coboundary of its apparent facet, as in Ripser. The working
+ coboundary is a radix heap of stream heads (keys never decrease within a
+ column).
+
+ Horizon (dimension 1). Cohomology only looks at cofacets up to the death of
+ each class, and the columns of dimension 1 are the edges without a common
+ earlier neighbour (relative neighbourhood graph minus the spanning tree).
+ Edges are therefore ranked, listed and classified only up to a horizon (an
+ eighth of the edges at first), which moves on demand when a coboundary walk
+ reaches it. After the reduction, every edge beyond the final horizon is shown
+ to have a common earlier neighbour; otherwise its columns are included and
+ the dimension is reduced again.
 */
 
 #include <algorithm>
@@ -32,6 +43,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <utility>
 #include <string>
 #include <vector>
 #include <sys/mman.h>
@@ -57,6 +69,9 @@ template <class T> struct HugeAlloc {
         return static_cast<T*>(ptr);
     }
     void deallocate(T* q, size_t) { free(q); }
+    // resize() default-initialises: no zeroing of arrays that are overwritten anyway
+    template <class U> void construct(U* p) { ::new ((void*)p) U; }
+    template <class U, class A> void construct(U* p, A&& a) { ::new ((void*)p) U(std::forward<A>(a)); }
     template <class U> bool operator==(const HugeAlloc<U>&) const { return true; }
     template <class U> bool operator!=(const HugeAlloc<U>&) const { return false; }
 };
@@ -74,6 +89,12 @@ static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #define PREFIX_RATIO 4
 #endif
 static const int MAXSIB = 8;
+#ifndef HORIZON_GROWTH
+#define HORIZON_GROWTH 2
+#endif
+#ifndef RADIX_BITS
+#define RADIX_BITS 8
+#endif
 #ifndef MIN_STEPS
 #define MIN_STEPS 64
 #endif
@@ -169,16 +190,16 @@ struct Engine {
     std::vector<value_t> dist;  // compressed lower triangle
     // edges in filtration order
     size_t E = 0;
-    std::vector<int32_t> elo, ehi;
-    std::vector<value_t> elen;
+    hvec<int32_t> elo, ehi;
+    hvec<value_t> elen;
     hvec<rank_t> RK;  // n x n rank matrix
     std::vector<uint32_t> nl_off;
     // per vertex, entries (rank << 32 | (partner + 1) << 16 | neighbour) by increasing rank,
     // where partner is the partner of the edge of that rank
     hvec<uint64_t> nl;
     hvec<uint32_t> epos;  // position of edge r in the lists of elo[r] and ehi[r]
-    std::vector<int32_t> partner;  // per edge: min C_e, or -1
-    std::vector<uint8_t> mst;
+    hvec<int32_t> partner;  // per edge: min C_e, or -1
+    hvec<uint8_t> mst;
     Binomial B;
     // critical cells by dimension (vertices ascending, block rank)
     std::vector<std::vector<int32_t>> crit_v;
@@ -239,75 +260,265 @@ struct Engine {
 #endif
 
     // ------------------------------------------------------------------
-    // Edges, ranks and rank-sorted neighbour lists
+    // Edges, ranks and rank-sorted neighbour lists, for a prefix of the
+    // filtration (the horizon) that is extended on demand
     // ------------------------------------------------------------------
-    void sort_edges() {
-        // keys (length bits << 32 | hi << 16 | lo), generated in CNS order
-        hvec<uint64_t> kv((size_t)n * (n - 1) / 2 + 1), tv;
-        uint64_t* keys = kv.data();
+    // Edge lengths are bucketed by value, and the sorted prefix always consists
+    // of whole buckets, so it never separates equal lengths. Ranks [0, E) are
+    // assigned; an edge beyond the horizon has rank RINF in RK, larger than every
+    // assigned rank, until its bucket is sorted.
+    size_t Etot = 0;                // edges up to the threshold
+    uint32_t bmin = 0;              // bucket of the length key k: (k - bmin) >> bshift
+    int bshift = 0, NB = 1, bdone = 0;
+    std::vector<uint32_t> bstart;   // number of edges in buckets below b (size NB + 1)
+    std::vector<uint32_t> deg_tot, deg_srt;  // degrees: all edges, sorted edges
+    bool lazy = false;              // horizon (dimension <= 1 only)
+    double horizon0 = 0.125;        // initial horizon, as a fraction of the edges
+
+    // order-preserving uint32 key of a float, and its inverse
+    static inline uint32_t fkey(value_t x) {
+        uint32_t b;
+        std::memcpy(&b, &x, 4);
+        return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    }
+    static inline value_t fval(uint32_t k) {
+        const uint32_t b = (k & 0x80000000u) ? (k & 0x7fffffffu) : ~k;
+        value_t x;
+        std::memcpy(&x, &b, 4);
+        return x;
+    }
+    inline int bucket_of(uint32_t k) const { return (int)((k - bmin) >> bshift); }
+
+    void init_edges() {
+        // degrees and range of the lengths up to the threshold
+        std::vector<uint32_t>& deg = deg_tot;
+        deg.assign(n, 0);
+        uint32_t lo = UINT32_MAX, hi = 0;
         size_t m = 0;
         for (int j = 1; j < n; ++j) {
-            const value_t* rowj = &dist[(size_t)j * (j - 1) / 2];
-            const uint64_t jj = (uint64_t)j << 16;
-            for (int i = 0; i < j; ++i) {
-                const value_t x = rowj[i];
-                if (x <= threshold) {
-                    uint32_t b;
-                    std::memcpy(&b, &x, 4);
-                    keys[m++] = ((uint64_t)b << 32) | jj | (uint32_t)i;
+            const value_t* r = &dist[(size_t)j * (j - 1) / 2];
+            uint32_t dj = 0;
+            for (int i = 0; i < j; ++i)
+                if (r[i] <= threshold) {
+                    const uint32_t k = fkey(r[i]);
+                    lo = std::min(lo, k);
+                    hi = std::max(hi, k);
+                    ++deg[i];
+                    ++dj;
                 }
+            deg[j] += dj;
+            m += dj;
+        }
+        Etot = m;
+        bmin = m ? lo : 0;
+        const uint32_t span = m ? hi - lo : 0;
+        bshift = 0;
+        while ((span >> bshift) >= (1u << 14)) ++bshift;
+        NB = (int)(span >> bshift) + 1;
+        bstart.assign(NB + 1, 0);
+        if (lazy) {
+            for (int j = 1; j < n; ++j) {
+                const value_t* r = &dist[(size_t)j * (j - 1) / 2];
+                for (int i = 0; i < j; ++i)
+                    if (r[i] <= threshold) ++bstart[bucket_of(fkey(r[i])) + 1];
             }
-        }
-        // stable LSD radix sort on the 32 length bits (16-bit digits): ties keep CNS order
-        {
-            tv.resize(m + 1);
-            uint64_t* tmp = tv.data();
-            std::vector<uint32_t> cnt(65537);
-            for (int sh = 32; sh < 64; sh += 16) {
-                std::fill(cnt.begin(), cnt.end(), 0);
-                for (size_t i = 0; i < m; ++i) ++cnt[((keys[i] >> sh) & 0xffff) + 1];
-                if (m && cnt[((keys[0] >> sh) & 0xffff) + 1] == m) continue;
-                for (int i = 0; i < 65536; ++i) cnt[i + 1] += cnt[i];
-                for (size_t i = 0; i < m; ++i) tmp[cnt[(keys[i] >> sh) & 0xffff]++] = keys[i];
-                std::swap(keys, tmp);
-            }
-        }
-        E = m;
-        elo.resize(E);
-        ehi.resize(E);
-        elen.resize(E);
-        for (size_t r = 0; r < E; ++r) {
-            const uint64_t k = keys[r];
-            elo[r] = (int)(k & 0xffff);
-            ehi[r] = (int)((k >> 16) & 0xffff);
-            const uint32_t b = (uint32_t)(k >> 32);
-            std::memcpy(&elen[r], &b, 4);
-        }
+            for (int b = 0; b < NB; ++b) bstart[b + 1] += bstart[b];
+        } else
+            std::fill(bstart.begin() + 1, bstart.end(), (uint32_t)Etot);
+        elo.resize(Etot);
+        ehi.resize(Etot);
+        elen.resize(Etot);
+        partner.resize(Etot);
+        mst.resize(Etot);
+        nl_off.assign(n + 1, 0);
+        deg_srt.assign(n, 0);
+        nl.resize(2 * Etot + 64);  // capacity; touched only as far as filled (padding for reads ahead)
+        epos.resize(2 * Etot);
+        RK.assign((size_t)n * n, RINF);
+        E = 0;
+        bdone = 0;
+        forward_init();
     }
 
-    // rank matrix and rank-sorted neighbour lists (needs partner)
-    void build_lists() {
-        RK.assign((size_t)n * n, RINF);
-        std::vector<uint32_t> deg(n + 1, 0);
-        for (size_t r = 0; r < E; ++r) {
-            ++deg[elo[r]];
-            ++deg[ehi[r]];
+    // sort the buckets [bdone, b1) and append their edges to the filtration
+    void extend_to(int b1) {
+        if (b1 <= bdone) return;
+        const size_t r0 = E, cnt = bstart[b1] - bstart[bdone];
+        const uint64_t klo = (uint64_t)bmin + ((uint64_t)bdone << bshift);
+        const uint64_t khi = b1 == NB ? (uint64_t)UINT32_MAX + 1 : (uint64_t)bmin + ((uint64_t)b1 << bshift);
+        if (cnt) {
+            // keys ((length key - klo) << 32 | hi << 16 | lo), generated in CNS order
+            hvec<uint64_t> kv(cnt), tv(cnt);
+            uint64_t *a = kv.data(), *t = tv.data();
+            size_t k = 0;
+            for (int j = 1; j < n; ++j) {
+                const value_t* r = &dist[(size_t)j * (j - 1) / 2];
+                const uint64_t jj = (uint64_t)j << 16;
+                for (int i = 0; i < j; ++i)
+                    if (r[i] <= threshold) {
+                        const uint64_t x = fkey(r[i]);
+                        if (x >= klo && x < khi) a[k++] = ((x - klo) << 32) | jj | (uint32_t)i;
+                    }
+            }
+            assert(k == cnt);
+            // stable LSD radix sort on the length offset (ties keep CNS order)
+            uint32_t span = 0;
+            for (size_t q = 0; q < cnt; ++q) span = std::max(span, (uint32_t)(a[q] >> 32));
+            for (int sh = 32; sh < 64 && (span >> (sh - 32)); sh += RADIX_BITS) {
+                const uint32_t R = 1u << RADIX_BITS, M = R - 1;
+                std::vector<uint32_t> c(R + 1, 0);
+                for (size_t q = 0; q < cnt; ++q) ++c[((a[q] >> sh) & M) + 1];
+                if (c[((a[0] >> sh) & M) + 1] == cnt) continue;
+                for (uint32_t d = 0; d < R; ++d) c[d + 1] += c[d];
+                for (size_t q = 0; q < cnt; ++q) t[c[(a[q] >> sh) & M]++] = a[q];
+                std::swap(a, t);
+            }
+            for (size_t q = 0; q < cnt; ++q) {
+                const uint64_t x = a[q];
+                elo[r0 + q] = (int)(x & 0xffff);
+                ehi[r0 + q] = (int)((x >> 16) & 0xffff);
+                elen[r0 + q] = fval((uint32_t)((x >> 32) + klo));
+            }
         }
-        nl_off.assign(n + 1, 0);
-        for (int v = 0; v < n; ++v) nl_off[v + 1] = nl_off[v] + deg[v];
-        nl.resize(nl_off[n]);
-        epos.resize(2 * E);
-        std::vector<uint32_t> fill(nl_off.begin(), nl_off.end() - 1);
-        for (size_t r = 0; r < E; ++r) {
+        E = r0 + cnt;
+        bdone = b1;
+        forward_edges(r0, E);
+        // Ranks, and the lists of the sorted edges, packed: the lists move up
+        // in place to make room (from the last vertex down), and positions held
+        // by edges and streams move with them.
+        std::vector<uint32_t> off(n + 1, 0);
+        for (size_t r = r0; r < E; ++r) ++deg_srt[elo[r]], ++deg_srt[ehi[r]];
+        for (int v = 0; v < n; ++v) off[v + 1] = off[v] + deg_srt[v];
+        std::vector<uint32_t> fill(n), fresh(n);
+        for (int v = n - 1; v >= 0; --v) {
+            const uint32_t len = nl_off[v + 1] - nl_off[v];
+            if (len && off[v] != nl_off[v]) std::memmove(&nl[off[v]], &nl[nl_off[v]], len * sizeof(uint64_t));
+            fill[v] = fresh[v] = off[v] + len;
+        }
+        if (r0) {
+            for (size_t r = 0; r < r0; ++r) {
+                epos[2 * r] += off[elo[r]] - nl_off[elo[r]];
+                epos[2 * r + 1] += off[ehi[r]] - nl_off[ehi[r]];
+            }
+            for (size_t id = 0; id < npool; ++id)
+                for (int i = 0; i < pool[id].q; ++i) pool[id].pos[i] += off[pool[id].v[i]] - nl_off[pool[id].v[i]];
+        }
+        for (size_t r = r0; r < E; ++r) {
             const int lo = elo[r], hi = ehi[r];
-            RK[(size_t)lo * n + hi] = RK[(size_t)hi * n + lo] = (rank_t)r;
             const uint64_t base = ((uint64_t)r << 32) | ((uint64_t)(uint32_t)(partner[r] + 1) << 16);
-            const uint32_t a = fill[lo]++, b = fill[hi]++;
-            nl[a] = base | (uint32_t)hi;
-            nl[b] = base | (uint32_t)lo;
-            epos[2 * r] = a;
-            epos[2 * r + 1] = b;
+            const uint32_t pa = fill[lo]++, pb = fill[hi]++;
+            nl[pa] = base | (uint32_t)hi;
+            nl[pb] = base | (uint32_t)lo;
+            epos[2 * r] = pa;
+            epos[2 * r + 1] = pb;
         }
+        // ranks row by row from the new list entries (each row stays in cache)
+        for (int v = 0; v < n; ++v) {
+            rank_t* rv = &RK[(size_t)v * n];
+            for (uint32_t q = fresh[v]; q < off[v + 1]; ++q) rv[nl[q] & 0xffff] = (rank_t)(nl[q] >> 32);
+        }
+        nl_off.swap(off);
+    }
+
+    // first bucket boundary with at least the given number of edges below it
+    int bucket_for(size_t edges) const {
+        return (int)(std::lower_bound(bstart.begin(), bstart.end(), (uint32_t)std::min(edges, Etot)) - bstart.begin());
+    }
+    // move the horizon: at least double the number of sorted edges
+    void extend_horizon() {
+        const int b = std::max(bdone + 1, bucket_for((size_t)(HORIZON_GROWTH * E) + 1));
+        extend_to(std::min(b, NB));
+#ifndef NDEBUG
+        dbg_refresh();
+#endif
+    }
+
+    // Edges beyond the horizon that are columns of dimension 1: a column has no
+    // common earlier neighbour of its endpoints, so it is an edge of the
+    // relative neighbourhood graph. Returns the largest bucket holding an edge
+    // beyond the horizon without such a neighbour, or -1.
+    int columns_beyond() const {
+        // pairs of vertices with a common neighbour through sorted edges (all earlier)
+        std::vector<uint64_t> cov((size_t)n * W, 0);
+        for (int x = 0; x < n; ++x) {
+            const uint64_t* gx = &g[(size_t)x * W];
+            for (int t = wlo_[x]; t <= whi_[x]; ++t)
+                for (uint64_t bits = gx[t]; bits; bits &= bits - 1) {
+                    uint64_t* ci = &cov[(size_t)(t * 64 + ctz64(bits)) * W];
+                    for (int u = wlo_[x]; u <= whi_[x]; ++u) ci[u] |= gx[u];
+                }
+        }
+        int worst = -1;
+        const uint64_t klo = (uint64_t)bmin + ((uint64_t)bdone << bshift);
+        for (int j = 1; j < n; ++j) {
+            const value_t* r = &dist[(size_t)j * (j - 1) / 2];
+            const uint64_t* cj = &cov[(size_t)j * W];
+            for (int i = 0; i < j; ++i) {
+                const value_t x = r[i];
+                if (!(x <= threshold) || (cj[i >> 6] >> (i & 63) & 1)) continue;
+                const uint32_t kx = fkey(x);
+                if (kx < klo) continue;
+                const int bk = bucket_of(kx);
+                if (bk <= worst || lune_witness(i, j, x)) continue;
+                worst = bk;
+            }
+        }
+        return worst;
+    }
+    // is there a vertex x with {a, x} and {b, x} both earlier than {a, b} (a < b)?
+    bool lune_witness(int a, int b, value_t L) const {
+        const index_t c = (index_t)b * (b - 1) / 2 + a;
+        auto earlier = [&](int u, int v) {
+            const value_t x = d(u, v);
+            if (x != L) return x < L;
+            const int lo = std::min(u, v), hi = std::max(u, v);
+            return (index_t)hi * (hi - 1) / 2 + lo < c;
+        };
+        // sorted neighbours of a (earlier than {a, b}), then of b, then all vertices
+        for (int t = wlo_[a]; t <= whi_[a]; ++t)
+            for (uint64_t bits = g[(size_t)a * W + t]; bits; bits &= bits - 1) {
+                const int x = t * 64 + ctz64(bits);
+                if (earlier(b, x)) return true;
+            }
+        for (int t = wlo_[b]; t <= whi_[b]; ++t)
+            for (uint64_t bits = g[(size_t)b * W + t]; bits; bits &= bits - 1) {
+                const int x = t * 64 + ctz64(bits);
+                if (earlier(a, x)) return true;
+            }
+        for (int x = 0; x < n; ++x)
+            if (x != a && x != b && earlier(a, x) && earlier(b, x)) return true;
+        return false;
+    }
+
+    // set the horizon: all columns and the complete spanning forest inside
+    void prepare_edges() {
+#ifdef PHASE_TIMES
+        auto T = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        double t0 = T();
+#define PHASE_MARK(name) do { const double t1 = T(); fprintf(stderr, "PHASE %s %.4f\n", name, t1 - t0); t0 = t1; } while (0)
+#else
+#define PHASE_MARK(name) do {} while (0)
+#endif
+        init_edges();
+        PHASE_MARK("init");
+        if (!lazy) {
+            extend_to(NB);
+            PHASE_MARK("sort+forward+lists");
+            return;
+        }
+        extend_to(std::max(1, bucket_for((size_t)(horizon0 * Etot))));
+        PHASE_MARK("sort+forward+lists");
+        // the spanning forest has to be complete for dimension 0; columns of
+        // dimension 1 beyond the horizon are ruled out after the reduction
+        while (components > 1 && bdone < NB) extend_horizon();
+#undef PHASE_MARK
+    }
+
+    // the head of a list at position pos: its rank, the horizon E as a lower
+    // bound if the list continues beyond the horizon, or RINF
+    inline rank_t list_head(int v, uint32_t pos) const {
+        if (pos < nl_off[v + 1]) return (rank_t)(nl[pos] >> 32);
+        return deg_srt[v] < deg_tot[v] ? (rank_t)E : RINF;
     }
 
     // first position in the list of v with rank > R (edge R incident to v), or rank >= lb
@@ -409,34 +620,40 @@ struct Engine {
     }
 
     std::vector<rank_t> crit_edges;
+    std::vector<int32_t> uf;
+    int components = 0;
 
-    void forward_pass() {
+    inline int find(int x) {
+        while (uf[x] != x) x = uf[x] = uf[uf[x]];
+        return x;
+    }
+    void forward_init() {
         W = (n + 63) / 64;
         g.assign((size_t)W * n, 0);
         wlo_.assign(n, W);
         whi_.assign(n, -1);
         scratch.assign((size_t)(dim_max + 2) * W, 0);
         stack.assign(dim_max + 2, 0);
-        partner.assign(E, -1);
-        mst.assign(E, 0);
         crit_v.assign(dim_max + 2, {});
         crit_r.assign(dim_max + 2, {});
-        std::vector<int32_t> uf(n);
+        uf.resize(n);
         for (int i = 0; i < n; ++i) uf[i] = i;
-        auto find = [&](int x) {
-            while (uf[x] != x) x = uf[x] = uf[uf[x]];
-            return x;
-        };
+        components = n;
         out.str("persistence intervals in dim 0:\n");
-        for (size_t r = 0; r < E; ++r) {
+    }
+    // spanning forest, partners and critical cells for the edges of ranks [r0, r1)
+    void forward_edges(size_t r0, size_t r1) {
+        for (size_t r = r0; r < r1; ++r) {
             const int a = elo[r], b = ehi[r];
             int ra = find(a), rb = find(b);
+            mst[r] = 0;
             if (ra != rb) {
                 uf[std::max(ra, rb)] = std::min(ra, rb);
                 mst[r] = 1;
+                --components;
                 if (elen[r] != 0) out.bar(0, elen[r]);
             }
-            if (dim_max == 1) {
+            if (dim_max <= 1) {
                 const int wl = std::max(wlo_[a], wlo_[b]), wh = std::min(whi_[a], whi_[b]);
                 const uint64_t *ga = &g[(size_t)a * W], *gb = &g[(size_t)b * W];
                 int first = -1;
@@ -447,7 +664,7 @@ struct Engine {
                     }
                 partner[r] = first;
                 if (first < 0 && !mst[r]) crit_edges.push_back((rank_t)r);
-            } else if (dim_max >= 2) {
+            } else {
                 const int wl = std::max(wlo_[a], wlo_[b]), wh = std::min(whi_[a], whi_[b]);
                 uint64_t* C = &scratch[0];
                 int first = -1, cl = W, ch = -1;
@@ -477,10 +694,6 @@ struct Engine {
             wlo_[b] = std::min(wlo_[b], a >> 6);
             whi_[b] = std::max(whi_[b], a >> 6);
         }
-        for (int v = 0; v < n; ++v)
-            if (find(v) == v) out.inf(0);
-        g.clear();
-        g.shrink_to_fit();
     }
 
     // ------------------------------------------------------------------
@@ -504,6 +717,24 @@ struct Engine {
         }
         for (; x < hi; ++x)
             if (r0[x] < K && r1[x] < K && r2[x] < K) return true;
+        return false;
+    }
+
+    // any x in [lo, hi) with r[k][x] < K for all k < m (SSE2)
+    static inline bool any_rows(const rank_t* const* r, int m, int lo, int hi, rank_t K) {
+        int x = lo;
+        const __m128i vK = _mm_set1_epi32(K);
+        for (; x + 4 <= hi; x += 4) {
+            __m128i acc = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r[0] + x)), vK);
+            for (int k = 1; k < m; ++k)
+                acc = _mm_and_si128(acc, _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r[k] + x)), vK));
+            if (_mm_movemask_epi8(acc)) return true;
+        }
+        for (; x < hi; ++x) {
+            bool all = true;
+            for (int k = 0; k < m && all; ++k) all = r[k][x] < K;
+            if (all) return true;
+        }
         return false;
     }
 
@@ -601,44 +832,30 @@ struct Engine {
             if (f >= 0) return f ? LOWER : CRITICAL;
             return any3(ru, rv, rm, p + 1, m, K) ? LOWER : CRITICAL;
         }
-        // p < m and p is an earlier neighbour of eu and ev
-        const rank_t* rr[MAXV];
+        // p < m and p is an earlier neighbour of eu and ev. Rows: eu, ev, the
+        // residuals other than m, then m.
+        const rank_t* rr[MAXV + 2];
+        int nrow = 0;
+        rr[nrow++] = ru;
+        rr[nrow++] = rv;
         bool pin = true;
         for (int i = 1; i < nr; ++i) {
-            rr[i] = row(res[i]);
-            pin = pin && rr[i][p] < K;
+            rr[nrow] = row(res[i]);
+            pin = pin && rr[nrow][p] < K;
+            ++nrow;
         }
         if (pin && rm[p] < K) return LOWER;
         WORK(classify_scans);
-        bool nonempty = pin;
         if (nr == 2) {
-            const rank_t* r1 = rr[1];
-            const int f = witness_walk(m, p, K, ru, rv, r1);
+            const int f = witness_walk(m, p, K, ru, rv, rr[2]);
             if (f == 1) return LOWER;
-            if (f == 0) {
-                // no witness adjacent to m: upper iff no vertex below m is a common neighbour
-                if (nonempty) return CRITICAL;
-                for (int w = p + 1; w < m; ++w)
-                    if (ru[w] < K && rv[w] < K && r1[w] < K) return CRITICAL;
-                return UPPER;
-            }
-            // lower iff some x in (p, m) is an earlier neighbour of eu, ev, res[1] and m
-            for (int w = p + 1; w < m; ++w) {
-                if (ru[w] >= K || rv[w] >= K || r1[w] >= K) continue;
-                nonempty = true;
-                if (rm[w] < K) return LOWER;
-            }
-            return nonempty ? CRITICAL : UPPER;
+            if (f == 0)  // no witness adjacent to m: upper iff no vertex below m is a common neighbour
+                return pin || any_rows(rr, nrow, p + 1, m, K) ? CRITICAL : UPPER;
         }
-        for (int w = p + 1; w < m; ++w) {
-            if (ru[w] >= K || rv[w] >= K) continue;
-            bool in = true;
-            for (int i = 1; i < nr && in; ++i) in = rr[i][w] < K;
-            if (!in) continue;
-            nonempty = true;
-            if (rm[w] < K) return LOWER;
-        }
-        return nonempty ? CRITICAL : UPPER;
+        // lower iff some x in (p, m) is an earlier neighbour of all vertices
+        rr[nrow] = rm;
+        if (any_rows(rr, nrow + 1, p + 1, m, K)) return LOWER;
+        return pin || any_rows(rr, nrow, p + 1, m, K) ? CRITICAL : UPPER;
     }
 
     // ------------------------------------------------------------------
@@ -657,13 +874,13 @@ struct Engine {
         index_t sC;
         int32_t g1;  // next group-1 vertex to scan, -1 when done
         int32_t ap;       // apparent partner vertex of rho if rho is lower (else -1)
-        int8_t ncs, ics;  // critical siblings collected from a short prefix (ncs < 0: not used)
+        int8_t ncs, ics;  // siblings collected from a short prefix (ncs < 0: not used)
         uint16_t cs[MAXSIB];
         rank_t g1K;  // pending group-1 cofacet (RINF: none)
         index_t g1C;
         int32_t g1w;
         uint8_t g1t;
-        uint32_t pos[MAXV - 1], end[MAXV - 1];
+        uint32_t pos[MAXV - 1];
         rank_t cK[MAXV - 1];  // per list: candidate key, or lower bound if cC < 0
         index_t cC[MAXV - 1];
         int32_t cw[MAXV - 1];
@@ -686,10 +903,11 @@ struct Engine {
     std::vector<std::vector<Expect>> dbg_list;
     std::vector<size_t> dbg_pos;
     void dbg_init(int id, const int32_t* v, int q, rank_t sK, index_t sC) {
-        if ((int)dbg_list.size() <= id) dbg_list.resize(id + 1), dbg_pos.resize(id + 1);
+        if ((int)dbg_list.size() <= id) dbg_list.resize(id + 1), dbg_pos.resize(id + 1), dbg_floor.resize(id + 1);
         std::vector<Expect>& L = dbg_list[id];
         L.clear();
         dbg_pos[id] = 0;
+        dbg_floor[id] = std::make_pair(sK, sC);
         int32_t tau[MAXV];
         for (int w = 0; w < n; ++w) {
             bool in = false;
@@ -713,10 +931,17 @@ struct Engine {
         else if (s.hC < 0) assert(i == L.size() || L[i].K >= s.hK);
         else assert(i < L.size() && L[i].K == s.hK && L[i].C == s.hC);
     }
+    std::vector<std::pair<rank_t, index_t>> dbg_floor;  // last consumed key of each stream
     void dbg_consume(int id, uint8_t t) {
         dbg_head(id);
         assert(pool[id].hC >= 0 && dbg_list[id][dbg_pos[id]].t == t);
+        dbg_floor[id] = std::make_pair(pool[id].hK, pool[id].hC);
         ++dbg_pos[id];
+    }
+    // after the horizon moves, cofacets with newly ranked edges join the expectations
+    void dbg_refresh() {
+        for (size_t id = 0; id < npool && id < dbg_floor.size(); ++id)
+            dbg_init((int)id, pool[id].v, pool[id].q, dbg_floor[id].first, dbg_floor[id].second);
     }
 #endif
 
@@ -859,6 +1084,68 @@ struct Engine {
         // earlier neighbour of ap is lower (ap is a witness below its minimal residual)
         const rank_t* ra = s.ap >= 0 ? row(s.ap) : nullptr;
         int w = s.g1;
+        // The vertices w of group 1 are earlier neighbours of eu and of ev: if
+        // one of these prefix lists is short, take the candidates from it, in
+        // increasing order, and classify them lazily as in the scan below
+        // (ncs == -1: undecided, -2: scan instead).
+        if (s.ncs == -1) {
+            s.ncs = -2;
+            const uint32_t la = epos[2 * R] - nl_off[eu], lb = epos[2 * R + 1] - nl_off[ev];
+            if (std::min(la, lb) * PREFIX_RATIO < (uint32_t)n) {
+                const int v = la <= lb ? eu : ev;
+                const rank_t* ro = la <= lb ? r1 : r0;
+                const uint64_t* it = &nl[nl_off[v]];
+                const uint64_t* e = it + std::min(la, lb);
+                int found[MAXSIB];
+                int nf = 0;
+                bool overflow = false;
+                for (; it < e; ++it) {
+                    const int x = (int)(*it & 0xffff);
+                    if (x < w || ro[x] >= R || r2[x] >= R || (ra && ra[x] < R)) continue;
+                    bool in = true;
+                    for (int i = 1; i < nrs && in; ++i) in = rows[i][x] < R;
+                    if (!in) continue;
+                    if (nf == MAXSIB) {
+                        overflow = true;
+                        break;
+                    }
+                    found[nf++] = x;
+                }
+                if (!overflow) {
+                    for (int i = 1; i < nf; ++i)
+                        for (int j = i; j > 0 && found[j - 1] > found[j]; --j) std::swap(found[j - 1], found[j]);
+                    s.ncs = (int8_t)nf;
+                    s.ics = 0;
+                    for (int i = 0; i < nf; ++i) s.cs[i] = (uint16_t)found[i];
+                }
+            }
+        }
+        if (s.ncs >= 0) {
+            while (s.ics < s.ncs) {
+                const int x = s.cs[s.ics++];
+                int k = 0, j = 0;
+                while (j < nrs && rs[j] < x) res[k++] = rs[j++];
+                res[k++] = x;
+                while (j < nrs) res[k++] = rs[j++];
+                const CellType t = classify(res, nrs + 1, R, eu, ev, p);
+                if (t == LOWER) {
+                    WORK(lower_skipped);
+                    continue;
+                }
+                const index_t c = cns_with(s.v, s.q, x, tau);
+                if (key_less(s.sK, s.sC, R, c)) {
+                    s.g1 = x + 1;
+                    s.g1K = R;
+                    s.g1C = c;
+                    s.g1w = x;
+                    s.g1t = t;
+                    return;
+                }
+            }
+            s.g1 = -1;
+            s.g1K = RINF;
+            return;
+        }
         while (w < n) {
             // next vertex below R in the rows of eu, ev and the first residual
             if (w + 8 <= n) {
@@ -901,15 +1188,34 @@ struct Engine {
         s.g1K = RINF;
     }
 
-    // walk list i up to rank bound (at least min_steps entries): find its
-    // next upper or critical cofacet, or leave a lower bound
+    // walk list i up to rank bound (at least MIN_STEPS entries): find its
+    // next upper or critical cofacet, or leave a lower bound; at the horizon,
+    // move the horizon if the walk has to continue beyond it
     void refine_list(Stream& s, int i, rank_t bound) {
-        uint32_t pos = s.pos[i];
-        const uint32_t end = s.end[i];
+        const int v = s.v[i];
         {
+            const uint32_t pos = s.pos[i], end = nl_off[v + 1];
             const uint32_t m = pos + MIN_STEPS < end ? pos + MIN_STEPS : end - 1;
             if (pos < end) bound = std::max(bound, (rank_t)(nl[m] >> 32));
         }
+        for (;;) {
+            if (walk_list(s, i, bound, nl_off[v + 1])) return;
+            s.cC[i] = -1;
+            if (deg_srt[v] == deg_tot[v]) {
+                s.cK[i] = RINF;
+                return;
+            }
+            if (bound < (rank_t)E) {
+                s.cK[i] = (rank_t)E;
+                return;
+            }
+            assert(lazy && s.q == 2);
+            extend_horizon();
+        }
+    }
+    // walk list i over the sorted entries before end; false if end is reached
+    bool walk_list(Stream& s, int i, rank_t bound, const uint32_t end) {
+        uint32_t pos = s.pos[i];
         const int v = s.v[i];
         if (s.q == 2) {
             const int o = s.v[1 - i];
@@ -921,7 +1227,7 @@ struct Engine {
                     s.pos[i] = pos;
                     s.cK[i] = K;
                     s.cC[i] = -1;
-                    return;
+                    return true;
                 }
                 WORK(group2_visits);
                 const int w = (int)(x & 0xffff);
@@ -965,7 +1271,7 @@ struct Engine {
                 s.cC[i] = c;
                 s.cw[i] = w;
                 s.ct[i] = t;
-                return;
+                return true;
             }
         } else {
             int32_t tau[MAXV], res[MAXV];
@@ -981,7 +1287,7 @@ struct Engine {
                     s.pos[i] = pos;
                     s.cK[i] = K;
                     s.cC[i] = -1;
-                    return;
+                    return true;
                 }
                 WORK(group2_visits);
                 const int w = (int)(x & 0xffff);
@@ -1001,12 +1307,11 @@ struct Engine {
                 s.cC[i] = c;
                 s.cw[i] = w;
                 s.ct[i] = t;
-                return;
+                return true;
             }
         }
         s.pos[i] = end;
-        s.cK[i] = RINF;
-        s.cC[i] = -1;
+        return false;
     }
 
     inline void refresh(Stream& s) {
@@ -1031,16 +1336,36 @@ struct Engine {
             else s.g1K = RINF;
         } else {
             const int i = s.hsrc;
-            s.cK[i] = s.pos[i] < s.end[i] ? (rank_t)(nl[s.pos[i]] >> 32) : RINF;
+            s.cK[i] = list_head(s.v[i], s.pos[i]);
             s.cC[i] = -1;
         }
         refresh(s);
     }
 
-    // resolve lower bounds of s up to rank bound
+    // resolve the lower bounds of s up to rank bound, and not beyond an exact
+    // key of s itself
     inline void refine(Stream& s, rank_t bound) {
         for (int i = 0; i < s.q; ++i)
-            if (s.cC[i] < 0 && s.cK[i] != RINF && s.cK[i] <= bound) refine_list(s, i, bound);
+            if (s.cC[i] >= 0) bound = std::min(bound, s.cK[i]);
+        bound = std::min(bound, s.g1K);
+        if (bound < (rank_t)E) {
+            for (int i = 0; i < s.q; ++i)
+                if (s.cC[i] < 0 && s.cK[i] != RINF && s.cK[i] <= bound) refine_list(s, i, bound);
+        } else {
+            // The walk may have to move the horizon: walk the list with the
+            // smallest lower bound first, and only as far as the other keys of s.
+            for (;;) {
+                int lo = -1;
+                for (int i = 0; i < s.q; ++i)
+                    if (s.cC[i] < 0 && s.cK[i] != RINF && (lo < 0 || s.cK[i] < s.cK[lo])) lo = i;
+                if (lo < 0 || s.cK[lo] > bound) break;
+                rank_t b = bound;
+                for (int i = 0; i < s.q; ++i)
+                    if (i != lo) b = std::min(b, s.cK[i]);
+                if (s.cK[lo] > b) break;  // an exact key of s comes first
+                refine_list(s, lo, b);
+            }
+        }
         refresh(s);
     }
 
@@ -1067,8 +1392,7 @@ struct Engine {
         const rank_t lb = std::max<rank_t>(sK, R + 1);
         for (int i = 0; i < q; ++i) {
             s.pos[i] = list_start(v[i], R, lb);
-            s.end[i] = nl_off[v[i] + 1];
-            s.cK[i] = s.pos[i] < s.end[i] ? (rank_t)(nl[s.pos[i]] >> 32) : RINF;
+            s.cK[i] = list_head(v[i], s.pos[i]);
             s.cC[i] = -1;
         }
         refresh(s);
@@ -1379,30 +1703,53 @@ struct Engine {
 #ifdef PHASE_TIMES
         auto T = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
         double t0 = T();
-        sort_edges();
-        double t1 = T();
-        forward_pass();
-        double t15 = T();
-        build_lists();
+#endif
+        prepare_edges();
+        // the spanning forest is complete: essential classes of dimension 0
+        for (int c = 0; c < components; ++c) out.inf(0);
+        if (!lazy) {
+            g.clear();
+            g.shrink_to_fit();
+        }
+#ifdef PHASE_TIMES
         double t2 = T();
-        fprintf(stderr, "PHASE sort %.4f forward %.4f lists %.4f\n", t1 - t0, t15 - t1, t2 - t15);
-#else
-        sort_edges();
-        forward_pass();
-        build_lists();
+        fprintf(stderr, "PHASE edges %.4f sorted %zu of %zu\n", t2 - t0, E, Etot);
 #endif
         Hash cleared, pivots;
         cleared.init(1);
         for (int dim = 1; dim <= dim_max; ++dim) {
             if (dim == 1) {
-                std::vector<int32_t> cv;
-                std::vector<rank_t> cr;
-                for (rank_t r : crit_edges) {
-                    cv.push_back(elo[r]);
-                    cv.push_back(ehi[r]);
-                    cr.push_back(r);
+                // With the horizon, columns of dimension 1 can appear while it
+                // moves during the reduction, or lie beyond it; in that case all
+                // columns are reduced again, in the right order.
+                const size_t mark = out.buf.size();
+                for (;;) {
+                    std::vector<int32_t> cv;
+                    std::vector<rank_t> cr;
+                    for (rank_t r : crit_edges) {
+                        cv.push_back(elo[r]);
+                        cv.push_back(ehi[r]);
+                        cr.push_back(r);
+                    }
+                    out.buf.resize(mark);
+                    reduce_dimension(1, cv, cr, cleared, pivots);
+                    if (!lazy) break;
+                    if (bdone < NB) {
+#ifdef PHASE_TIMES
+                        const double tb = T();
+#endif
+                        const int b = columns_beyond();
+#ifdef PHASE_TIMES
+                        fprintf(stderr, "PHASE columns-beyond %.4f (bucket %d, horizon %zu)\n", T() - tb, b, E);
+#endif
+                        if (b >= 0) extend_to(b + 1);
+                        assert(bdone == NB || columns_beyond() < 0);
+                    }
+                    if (crit_edges.size() == cr.size()) break;
+#ifdef PHASE_TIMES
+                    fprintf(stderr, "PHASE redo with %zu columns (was %zu)\n", crit_edges.size(), cr.size());
+#endif
                 }
-                reduce_dimension(1, cv, cr, cleared, pivots);
             } else {
                 reduce_dimension(dim, crit_v[dim], crit_r[dim], cleared, pivots);
             }
@@ -1412,6 +1759,9 @@ struct Engine {
             t2 = T();
 #endif
         }
+#ifdef PHASE_TIMES
+        fprintf(stderr, "PHASE final-horizon %zu of %zu\n", E, Etot);
+#endif
     }
 };
 
@@ -1419,10 +1769,12 @@ int main(int argc, char** argv) {
     const char* filename = nullptr;
     int dim_max = 1;
     value_t threshold = std::numeric_limits<value_t>::max();
+    double horizon = 0.125;  // initial horizon in dimension 1 (fraction of edges; 0: off)
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--dim") dim_max = atoi(argv[++i]);
         else if (a == "--threshold") threshold = (value_t)atof(argv[++i]);
+        else if (a == "--horizon") horizon = atof(argv[++i]);
         else if (a == "--format") {
             std::string f = argv[++i];
             if (f != "binary") {
@@ -1491,6 +1843,8 @@ int main(int argc, char** argv) {
         threshold = n ? *std::min_element(rmax.begin(), rmax.end()) : 0;
     }
     en.threshold = threshold;
+    en.lazy = en.dim_max <= 1 && horizon > 0;
+    en.horizon0 = std::min(1.0, horizon);
     {
         char t[128];
         snprintf(t, sizeof t, "distance matrix with %d points, using threshold at %.10g\n", n, (double)en.threshold);

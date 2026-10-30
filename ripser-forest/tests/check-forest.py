@@ -9,9 +9,11 @@ ripser-forest: it also checks every cell type and every coboundary stream
 against a brute-force computation.
 
 Usage: python check-forest.py FOREST_BINARY RIPSER_BINARY [cases] [seed]
+Extra arguments for ripser-forest (e.g. --horizon 0.01) can be given in FOREST_ARGS,
+and DIM=k fixes the homology dimension.
 """
 from pathlib import Path
-import re, struct, subprocess, sys, tempfile
+import os, re, struct, subprocess, sys, tempfile
 import numpy as np
 
 forest, ripser = sys.argv[1], sys.argv[2]
@@ -69,6 +71,7 @@ def instance(i):
     D = D + D.T
     n = len(D)
     dim = int(rng.integers(1, 5)) if n <= 40 else int(rng.integers(1, 4)) if n <= 90 else int(rng.integers(1, 3))
+    dim = int(os.environ.get('DIM', dim))
     off = D[np.tril_indices(n, -1)]
     thr = None if rng.random() < 0.3 else float(np.quantile(off, float(rng.choice([0.15, 0.3, 0.5, 0.8, 1.0]))))
     return D.astype('f'), dim, thr
@@ -80,7 +83,7 @@ for i in range(cases):
     D[np.tril_indices(len(D), -1)].astype('<f4').tofile(tmp)
     args = ['--format', 'binary', '--dim', str(dim)] + (['--threshold', repr(thr)] if thr is not None else []) + [str(tmp)]
     a = subprocess.run([ripser] + args, capture_output=True, text=True, timeout=600)
-    b = subprocess.run([forest] + args, capture_output=True, text=True, timeout=600)
+    b = subprocess.run([forest] + os.environ.get('FOREST_ARGS', '').split() + args, capture_output=True, text=True, timeout=600)
     if a.returncode or b.returncode or parse(a.stdout) != parse(b.stdout):
         keep = Path(f'forest-failure-{i}.bin')
         tmp.replace(keep)
