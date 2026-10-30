@@ -4,8 +4,9 @@ Random inputs: Euclidean point clouds, small-integer dissimilarities with many
 ties and zero entries, two-valued complete graphs, lattices and circles with
 duplicated points; 5-140 vertices including 64-bit word boundaries; homology
 dimensions 1-4; thresholds from the 15th percentile to the enclosing radius.
-Complete float32 barcodes must agree exactly. The assertion-enabled build of
-ripser-forest is used.
+Complete float32 barcodes must agree exactly. Use the assertion build of
+ripser-forest: it also checks every cell type and every coboundary stream
+against a brute-force computation.
 
 Usage: python check-forest.py FOREST_BINARY RIPSER_BINARY [cases] [seed]
 """

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build ripser-forest (release and assertion-enabled) with the flags used for all benchmarked programs.
+# Build ripser-forest with the flags used for all benchmarked programs, an assertion build that
+# checks every cell type and every coboundary stream against brute force (small inputs only),
+# and a build that counts operations.
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
