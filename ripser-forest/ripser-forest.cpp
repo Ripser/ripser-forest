@@ -98,6 +98,10 @@ static const int MAXSIB = 8;
 #ifndef MIN_STEPS
 #define MIN_STEPS 64
 #endif
+// first walk of a stream re-added at a collision (its head is rarely needed)
+#ifndef FIRST_STEPS
+#define FIRST_STEPS 4
+#endif
 
 #ifdef COUNT_WORK
 #define WORK(x) (++work.x)
@@ -885,6 +889,7 @@ struct Engine {
         index_t cC[MAXV - 1];
         int32_t cw[MAXV - 1];
         uint8_t ct[MAXV - 1];
+        uint16_t st[MAXV - 1];  // per list: minimal entries of the next walk
         rank_t hK;  // stream key: minimum of the above
         index_t hC;
         int8_t hsrc;
@@ -1188,15 +1193,17 @@ struct Engine {
         s.g1K = RINF;
     }
 
-    // walk list i up to rank bound (at least MIN_STEPS entries): find its
-    // next upper or critical cofacet, or leave a lower bound; at the horizon,
-    // move the horizon if the walk has to continue beyond it
+    // walk list i up to rank bound (at least st[i] entries, which doubles up
+    // to MIN_STEPS): find its next upper or critical cofacet, or leave a lower
+    // bound; at the horizon, move the horizon if the walk has to continue
+    // beyond it
     void refine_list(Stream& s, int i, rank_t bound) {
         const int v = s.v[i];
         {
             const uint32_t pos = s.pos[i], end = nl_off[v + 1];
-            const uint32_t m = pos + MIN_STEPS < end ? pos + MIN_STEPS : end - 1;
+            const uint32_t m = pos + s.st[i] < end ? pos + s.st[i] : end - 1;
             if (pos < end) bound = std::max(bound, (rank_t)(nl[m] >> 32));
+            s.st[i] = (uint16_t)std::min(2 * s.st[i], MIN_STEPS);
         }
         for (;;) {
             if (walk_list(s, i, bound, nl_off[v + 1])) return;
@@ -1370,8 +1377,10 @@ struct Engine {
     }
 
     // new stream for the coboundary of rho, restricted to keys > (sK, sC);
-    // g1start: first vertex to consider in rho's own block
-    int make_stream(const int32_t* v, int q, rank_t R, rank_t sK, index_t sC, int g1start = 0, int ap = -1) {
+    // g1start: first vertex to consider in rho's own block; steps: entries of
+    // the first walk of each list
+    int make_stream(const int32_t* v, int q, rank_t R, rank_t sK, index_t sC, int g1start = 0, int ap = -1,
+                    int steps = MIN_STEPS) {
         WORK(streams);
         if (npool == pool.size()) pool.emplace_back();
         Stream& s = pool[npool++];
@@ -1394,6 +1403,7 @@ struct Engine {
             s.pos[i] = list_start(v[i], R, lb);
             s.cK[i] = list_head(v[i], s.pos[i]);
             s.cC[i] = -1;
+            s.st[i] = (uint16_t)steps;
         }
         refresh(s);
 #ifndef NDEBUG
@@ -1525,6 +1535,10 @@ struct Engine {
         }
     };
 
+    // With the horizon, a column of dimension 1 that appears while the horizon
+    // moves invalidates the reduction so far: stop, and reduce again.
+    size_t crit_limit = SIZE_MAX;
+
     void reduce_dimension(int dim, const std::vector<int32_t>& cv, const std::vector<rank_t>& cr,
                           const Hash& cleared, Hash& pivots) {
         {
@@ -1585,6 +1599,7 @@ struct Engine {
                         dbg_head(s0);
 #endif
                         if (h.hK != RINF) hpush(s0);
+                        if (crit_edges.size() > crit_limit) return;
                         continue;
                     }
                     pK = h.hK;
@@ -1635,11 +1650,12 @@ struct Engine {
                 const int32_t j = pivots.get(pC);
                 if (j >= 0) {
                     WORK(collisions);
-                    // add the stored reduction column of j
+                    // add the stored reduction column of j; most of these
+                    // streams are never popped, so their first walks are short
                     for (int32_t t = col_vstart[j]; t < col_vstart[j + 1]; ++t) {
                         const int32_t* xv = &v_verts[(size_t)t * q];
                         WORK(readds);
-                        int nid = make_stream(xv, q, v_rank[t], pK, pC);
+                        int nid = make_stream(xv, q, v_rank[t], pK, pC, 0, -1, FIRST_STEPS);
                         if (nid >= 0) hpush(nid);
                         vlist.push_back({cns_of(xv, q, B), (uint32_t)vbufr.size()});
                         vbuf.insert(vbuf.end(), xv, xv + q);
@@ -1720,8 +1736,9 @@ struct Engine {
         for (int dim = 1; dim <= dim_max; ++dim) {
             if (dim == 1) {
                 // With the horizon, columns of dimension 1 can appear while it
-                // moves during the reduction, or lie beyond it; in that case all
-                // columns are reduced again, in the right order.
+                // moves during the reduction (the reduction then stops at once),
+                // or lie beyond it; in that case all columns are reduced again,
+                // in the right order.
                 const size_t mark = out.buf.size();
                 for (;;) {
                     std::vector<int32_t> cv;
@@ -1732,8 +1749,16 @@ struct Engine {
                         cr.push_back(r);
                     }
                     out.buf.resize(mark);
+                    crit_limit = lazy ? crit_edges.size() : SIZE_MAX;
                     reduce_dimension(1, cv, cr, cleared, pivots);
+                    crit_limit = SIZE_MAX;
                     if (!lazy) break;
+                    if (crit_edges.size() != cr.size()) {
+#ifdef PHASE_TIMES
+                        fprintf(stderr, "PHASE redo with %zu columns (was %zu, stopped early)\n", crit_edges.size(), cr.size());
+#endif
+                        continue;
+                    }
                     if (bdone < NB) {
 #ifdef PHASE_TIMES
                         const double tb = T();

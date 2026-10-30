@@ -10,7 +10,8 @@ against a brute-force computation.
 
 Usage: python check-forest.py FOREST_BINARY RIPSER_BINARY [cases] [seed]
 Extra arguments for ripser-forest (e.g. --horizon 0.01) can be given in FOREST_ARGS,
-and DIM=k fixes the homology dimension.
+DIM=k fixes the homology dimension, and KIND=semimetric draws every case as a
+random semimetric (independent dissimilarities, uniform on (0, 1], float32).
 """
 from pathlib import Path
 import os, re, struct, subprocess, sys, tempfile
@@ -43,7 +44,11 @@ def euclidean(P):
 
 def instance(i):
     kind = i % 7
-    if kind == 0:
+    if os.environ.get('KIND') == 'semimetric':
+        n = int(rng.integers(5, 140))
+        D = 1.0 - rng.random((n, n))
+        kind = -1
+    elif kind == 0:
         n = int(rng.integers(5, 90))
         D = euclidean(rng.normal(size=(n, int(rng.integers(2, 5)))))
     elif kind == 1:
@@ -90,5 +95,8 @@ for i in range(cases):
         sys.exit(f'FAIL case {i}: n={len(D)} dim={dim} threshold={thr} rc={a.returncode}/{b.returncode} '
                  f'input kept at {keep.resolve()}\n{b.stderr[-1500:]}')
     count += 1
-print(f'PASS {count} random cases: ripser-forest barcodes identical to upstream Ripser '
-      '(point clouds, ties, zero entries, lattices, duplicated points, word boundaries, dimensions 1-4).')
+kinds = ('random semimetrics' if os.environ.get('KIND') == 'semimetric' else
+         'point clouds, ties, zero entries, lattices, duplicated points, word boundaries')
+dims = f'dimension {os.environ["DIM"]}' if 'DIM' in os.environ else 'dimensions 1-4'
+extra = f', ripser-forest {os.environ["FOREST_ARGS"]}' if os.environ.get('FOREST_ARGS') else ''
+print(f'PASS {count} random cases: ripser-forest barcodes identical to upstream Ripser ({kinds}, {dims}{extra}).')
