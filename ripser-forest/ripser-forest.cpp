@@ -2,8 +2,8 @@
  ripser-forest: Ripser's cohomology algorithm restricted to the critical cells
  of the edge-block generation forest (F2 coefficients).
 
- Order. Edges are ranked by (length, CNS index); --ties decreasing or random
- breaks ties between equal lengths differently. A simplex is keyed by
+ Order. Edges are ranked by (length, CNS index); --ties decreasing, random or
+ lexicographic breaks ties between equal lengths differently. A simplex is keyed by
  (rank of its maximal edge, dimension, CNS index); this refines the diameter
  filtration. The block of an edge e consists of e u S with S a clique of
  common neighbours of e through strictly earlier edges. In each block, the
@@ -99,9 +99,11 @@ static const int MAXSIB = 8;
 #ifndef MIN_STEPS
 #define MIN_STEPS 64
 #endif
-// Order of edges of equal length (option --ties): 0 by increasing CNS index (the default), 1 by
-// decreasing CNS index (Ripser's edge order), 2 pseudo-randomly, by a hash of the edge and then by
-// increasing CNS index. Every choice refines the length order, so the barcode is the same.
+// Order of edges of equal length (option --ties): 0 by increasing CNS index (the default; the
+// colexicographic order of the edges), 1 by decreasing CNS index (Ripser's edge order), 2
+// pseudo-randomly, by a hash of the edge and then by increasing CNS index, 3 lexicographically, by
+// the smaller and then the larger vertex. Every choice refines the length order, so the barcode
+// is the same.
 #ifndef TIE_ORDER
 #define TIE_ORDER 0
 #endif
@@ -367,7 +369,7 @@ struct Engine {
         const uint64_t khi = b1 == NB ? (uint64_t)UINT32_MAX + 1 : (uint64_t)bmin + ((uint64_t)b1 << bshift);
         if (cnt) {
             // keys ((length key - klo) << 32 | hi << 16 | lo), generated in CNS order (in
-            // decreasing CNS order for --ties decreasing)
+            // decreasing CNS order for --ties decreasing, by lo and then hi for lexicographic)
             hvec<uint64_t> kv(cnt), tv(cnt);
             uint64_t *a = kv.data(), *t = tv.data();
             size_t k = 0;
@@ -381,6 +383,15 @@ struct Engine {
                             if (x >= klo && x < khi) a[k++] = ((x - klo) << 32) | jj | (uint32_t)i;
                         }
                 }
+            } else if (tie_order == 3) {
+                for (int i = 0; i < n - 1; ++i)
+                    for (int j = i + 1; j < n; ++j) {
+                        const value_t y = dist[(size_t)j * (j - 1) / 2 + i];
+                        if (y <= threshold) {
+                            const uint64_t x = fkey(y);
+                            if (x >= klo && x < khi) a[k++] = ((x - klo) << 32) | ((uint64_t)j << 16) | (uint32_t)i;
+                        }
+                    }
             } else
                 for (int j = 1; j < n; ++j) {
                     const value_t* r = &dist[(size_t)j * (j - 1) / 2];
@@ -404,7 +415,7 @@ struct Engine {
                     std::swap(a, t);
                 }
             }
-            // stable LSD radix sort on the length offset (ties keep CNS order)
+            // stable LSD radix sort on the length offset (ties keep the order of generation)
             uint32_t span = 0;
             for (size_t q = 0; q < cnt; ++q) span = std::max(span, (uint32_t)(a[q] >> 32));
             for (int sh = 32; sh < 64 && (span >> (sh - 32)); sh += RADIX_BITS) {
@@ -518,6 +529,7 @@ struct Engine {
             const int lo = std::min(u, v), hi = std::max(u, v);
             const index_t cuv = (index_t)hi * (hi - 1) / 2 + lo;
             if (tie_order == 1) return cuv > c;
+            if (tie_order == 3) return lo != a ? lo < a : hi < b;
             if (tie_order == 2) {
                 const uint32_t h = tie_hash((uint32_t)hi << 16 | (uint32_t)lo);
                 if (h != hc) return h < hc;
@@ -1851,8 +1863,9 @@ int main(int argc, char** argv) {
             if (o == "increasing") tie_order = 0;
             else if (o == "decreasing") tie_order = 1;
             else if (o == "random") tie_order = 2;
+            else if (o == "lexicographic") tie_order = 3;
             else {
-                fprintf(stderr, "--ties takes increasing, decreasing or random\n");
+                fprintf(stderr, "--ties takes increasing, decreasing, random or lexicographic\n");
                 return 1;
             }
         }
