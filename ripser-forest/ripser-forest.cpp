@@ -2,7 +2,8 @@
  ripser-forest: Ripser's cohomology algorithm restricted to the critical cells
  of the edge-block generation forest (F2 coefficients).
 
- Order. Edges are ranked by (length, CNS index). A simplex is keyed by
+ Order. Edges are ranked by (length, CNS index); --ties decreasing or random
+ breaks ties between equal lengths differently. A simplex is keyed by
  (rank of its maximal edge, dimension, CNS index); this refines the diameter
  filtration. The block of an edge e consists of e u S with S a clique of
  common neighbours of e through strictly earlier edges. In each block, the
@@ -98,6 +99,20 @@ static const int MAXSIB = 8;
 #ifndef MIN_STEPS
 #define MIN_STEPS 64
 #endif
+// Order of edges of equal length (option --ties): 0 by increasing CNS index (the default), 1 by
+// decreasing CNS index (Ripser's edge order), 2 pseudo-randomly, by a hash of the edge and then by
+// increasing CNS index. Every choice refines the length order, so the barcode is the same.
+#ifndef TIE_ORDER
+#define TIE_ORDER 0
+#endif
+static int tie_order = TIE_ORDER;
+// hash of an edge, given as (larger vertex << 16 | smaller vertex)
+static inline uint32_t tie_hash(uint32_t pair) {
+    uint64_t z = pair + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return (uint32_t)((z ^ (z >> 31)) >> 32);
+}
 // first walk of a stream re-added at a collision (its head is rarely needed)
 #ifndef FIRST_STEPS
 #define FIRST_STEPS 4
@@ -351,20 +366,44 @@ struct Engine {
         const uint64_t klo = (uint64_t)bmin + ((uint64_t)bdone << bshift);
         const uint64_t khi = b1 == NB ? (uint64_t)UINT32_MAX + 1 : (uint64_t)bmin + ((uint64_t)b1 << bshift);
         if (cnt) {
-            // keys ((length key - klo) << 32 | hi << 16 | lo), generated in CNS order
+            // keys ((length key - klo) << 32 | hi << 16 | lo), generated in CNS order (in
+            // decreasing CNS order for --ties decreasing)
             hvec<uint64_t> kv(cnt), tv(cnt);
             uint64_t *a = kv.data(), *t = tv.data();
             size_t k = 0;
-            for (int j = 1; j < n; ++j) {
-                const value_t* r = &dist[(size_t)j * (j - 1) / 2];
-                const uint64_t jj = (uint64_t)j << 16;
-                for (int i = 0; i < j; ++i)
-                    if (r[i] <= threshold) {
-                        const uint64_t x = fkey(r[i]);
-                        if (x >= klo && x < khi) a[k++] = ((x - klo) << 32) | jj | (uint32_t)i;
-                    }
-            }
+            if (tie_order == 1) {
+                for (int j = n - 1; j >= 1; --j) {
+                    const value_t* r = &dist[(size_t)j * (j - 1) / 2];
+                    const uint64_t jj = (uint64_t)j << 16;
+                    for (int i = j - 1; i >= 0; --i)
+                        if (r[i] <= threshold) {
+                            const uint64_t x = fkey(r[i]);
+                            if (x >= klo && x < khi) a[k++] = ((x - klo) << 32) | jj | (uint32_t)i;
+                        }
+                }
+            } else
+                for (int j = 1; j < n; ++j) {
+                    const value_t* r = &dist[(size_t)j * (j - 1) / 2];
+                    const uint64_t jj = (uint64_t)j << 16;
+                    for (int i = 0; i < j; ++i)
+                        if (r[i] <= threshold) {
+                            const uint64_t x = fkey(r[i]);
+                            if (x >= klo && x < khi) a[k++] = ((x - klo) << 32) | jj | (uint32_t)i;
+                        }
+                }
             assert(k == cnt);
+            if (tie_order == 2) {
+                // stable LSD radix sort on the hash of the edge, before the sort on the length
+                const uint32_t R = 1u << RADIX_BITS, M = R - 1;
+                std::vector<uint32_t> c(R + 1);
+                for (int sh = 0; sh < 32; sh += RADIX_BITS) {
+                    std::fill(c.begin(), c.end(), 0);
+                    for (size_t q = 0; q < cnt; ++q) ++c[((tie_hash((uint32_t)a[q]) >> sh) & M) + 1];
+                    for (uint32_t d = 0; d < R; ++d) c[d + 1] += c[d];
+                    for (size_t q = 0; q < cnt; ++q) t[c[(tie_hash((uint32_t)a[q]) >> sh) & M]++] = a[q];
+                    std::swap(a, t);
+                }
+            }
             // stable LSD radix sort on the length offset (ties keep CNS order)
             uint32_t span = 0;
             for (size_t q = 0; q < cnt; ++q) span = std::max(span, (uint32_t)(a[q] >> 32));
@@ -472,11 +511,18 @@ struct Engine {
     // is there a vertex x with {a, x} and {b, x} both earlier than {a, b} (a < b)?
     bool lune_witness(int a, int b, value_t L) const {
         const index_t c = (index_t)b * (b - 1) / 2 + a;
+        const uint32_t hc = tie_hash((uint32_t)b << 16 | (uint32_t)a);
         auto earlier = [&](int u, int v) {
             const value_t x = d(u, v);
             if (x != L) return x < L;
             const int lo = std::min(u, v), hi = std::max(u, v);
-            return (index_t)hi * (hi - 1) / 2 + lo < c;
+            const index_t cuv = (index_t)hi * (hi - 1) / 2 + lo;
+            if (tie_order == 1) return cuv > c;
+            if (tie_order == 2) {
+                const uint32_t h = tie_hash((uint32_t)hi << 16 | (uint32_t)lo);
+                if (h != hc) return h < hc;
+            }
+            return cuv < c;
         };
         // sorted neighbours of a (earlier than {a, b}), then of b, then all vertices
         for (int t = wlo_[a]; t <= whi_[a]; ++t)
@@ -1800,6 +1846,16 @@ int main(int argc, char** argv) {
         if (a == "--dim") dim_max = atoi(argv[++i]);
         else if (a == "--threshold") threshold = (value_t)atof(argv[++i]);
         else if (a == "--horizon") horizon = atof(argv[++i]);
+        else if (a == "--ties") {
+            const std::string o = argv[++i];
+            if (o == "increasing") tie_order = 0;
+            else if (o == "decreasing") tie_order = 1;
+            else if (o == "random") tie_order = 2;
+            else {
+                fprintf(stderr, "--ties takes increasing, decreasing or random\n");
+                return 1;
+            }
+        }
         else if (a == "--format") {
             std::string f = argv[++i];
             if (f != "binary") {
