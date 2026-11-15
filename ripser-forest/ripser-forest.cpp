@@ -15,12 +15,15 @@
  Reduction. As in Ripser, cohomology columns are reduced dimension by
  dimension in reverse filtration order with clearing, implicitly generated
  coboundaries and stored reduction columns. Only critical cells become
- columns: lower cells are apparent, upper cells are cleared. Coboundaries are
+ columns: as in Ripser, a simplex in an apparent pair is not a column, and
+ the forest shows which simplices these are (lower cells are the apparent
+ facets, upper cells the apparent cofacets). Coboundaries are
  generated lazily, in filtration order, from rank-sorted neighbour lists and
  contain only upper and critical cofacets: a lower cell is positive, so it can
  never be the pivot of a working coboundary, and dropping it from every
- coboundary leaves every pivot unchanged. An upper pivot is eliminated by
- adding the coboundary of its apparent facet, as in Ripser. The working
+ coboundary leaves every pivot unchanged. A pivot that is an upper cell is
+ eliminated by adding the coboundary of its apparent facet (reduction by an
+ apparent cofacet), as in Ripser. The working
  coboundary is a radix heap of stream heads (keys never decrease within a
  column).
 
@@ -124,15 +127,15 @@ static inline uint32_t tie_hash(uint32_t pair) {
 #define WORK(x) (++work.x)
 struct Work {
     unsigned long long columns = 0, streams = 0, heads = 0, lower_skipped = 0, group2_visits = 0,
-                       group1_scans = 0, hops = 0, collisions = 0, readds = 0, pairs = 0,
+                       group1_scans = 0, apparent_reductions = 0, collisions = 0, readds = 0, pairs = 0,
                        classify_scans = 0, critical_cells = 0, emergent = 0;
     ~Work() {
         fprintf(stderr,
                 "WORK {\"columns\":%llu,\"streams\":%llu,\"heads\":%llu,\"lower_skipped\":%llu,"
-                "\"group2_visits\":%llu,\"group1_scans\":%llu,\"hops\":%llu,\"collisions\":%llu,"
+                "\"group2_visits\":%llu,\"group1_scans\":%llu,\"apparent_reductions\":%llu,\"collisions\":%llu,"
                 "\"readds\":%llu,\"pairs\":%llu,\"classify_scans\":%llu,\"critical_cells\":%llu,"
                 "\"emergent\":%llu}\n",
-                columns, streams, heads, lower_skipped, group2_visits, group1_scans, hops,
+                columns, streams, heads, lower_skipped, group2_visits, group1_scans, apparent_reductions,
                 collisions, readds, pairs, classify_scans, critical_cells, emergent);
     }
 } work;
@@ -1723,8 +1726,9 @@ struct Engine {
                     continue;
                 }
                 if (ptype == UPPER) {
-                    WORK(hops);
-                    // apparent facet: remove the minimal residual vertex
+                    WORK(apparent_reductions);
+                    // reduction by an apparent cofacet: add the coboundary of
+                    // the apparent facet, which removes the minimal residual vertex
                     const int eu = elo[pK], ev = ehi[pK];
                     int32_t rho[MAXV];
                     int k = 0, mres = -1;
