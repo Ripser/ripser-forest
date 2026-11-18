@@ -147,7 +147,7 @@ static inline uint32_t tie_hash(uint32_t pair) {
 // column: it has windows once it has passed WIN_HEAVY list entries, and a window aims at the
 // larger of WIN_MIN entries and (entries passed so far) >> WIN_SHIFT.
 #ifndef COL_CHUNK
-#define COL_CHUNK 64
+#define COL_CHUNK 16
 #endif
 #ifndef FWD_CHUNK
 #define FWD_CHUNK 16
@@ -583,7 +583,6 @@ struct Engine {
             }
             for (size_t id = 0; id < npool; ++id)
                 for (int i = 0; i < pool[id].q; ++i) pool[id].pos[i] += off[pool[id].v[i]] - nl_off[pool[id].v[i]];
-            for (Col* c : reloc) relocate_col(c, off);
         }
         for (size_t r = r0; r < E; ++r) {
             const int lo = elo[r], hi = ehi[r];
@@ -612,7 +611,6 @@ struct Engine {
         extend_to(std::min(b, NB));
 #ifndef NDEBUG
         dbg_refresh(dbg, pool.data(), npool);
-        for (Col* c : reloc) dbg_refresh_col(c);
 #endif
     }
 
@@ -1099,8 +1097,6 @@ struct Engine {
     };
     std::vector<Stream> pool;
     size_t npool = 0;
-    struct Col;
-    std::vector<Col*> reloc;  // columns waiting at the horizon: their list positions move with the lists
 
 #ifndef NDEBUG
     // Assertion builds compare every stream with its brute-force coboundary:
@@ -2089,30 +2085,35 @@ struct Engine {
     // ------------------------------------------------------------------
     // Columns. The threads take the columns in reverse filtration order, a few at
     // a time, and reduce them as the sequential program does, against a shared
-    // table of pivots (Morozov and Nigmetov, Towards lock-free persistent homology,
-    // SPAA 2020). A column that ends with a pivot publishes its reduction column,
-    // which is never changed afterwards, and enters the table as the owner of the
-    // pivot. If the pivot belongs to a column that comes earlier in the reduction
-    // order (a larger index), that column is added. If it belongs to a later
-    // column, this column takes the pivot over, and its thread goes on to reduce
-    // the displaced column, to which it adds its own. The pairs do not depend on
-    // the schedule; they are written in the order of the columns at the end.
+    // table of pivots (Morozov and Nigmetov, Towards lockfree persistent homology,
+    // SPAA 2020, doi:10.1145/3350755.3400244). A column that ends with a pivot
+    // publishes its reduction column, which is never changed afterwards, and
+    // enters the table as the owner of the pivot. If the pivot belongs to a column
+    // that comes earlier in the reduction order (a larger index), that column is
+    // added. If it belongs to a later column, this column takes the pivot over,
+    // and its thread goes on to reduce the displaced column, to which it adds its
+    // own. The pairs do not depend on the schedule; they are written in the order
+    // of the columns at the end.
     //
     // Windows. Most of the work of a long column is the walk of its coboundary
     // iterators over the neighbour lists. When a column has passed WIN_HEAVY list
     // entries and other threads have run out of columns, its iterators are
     // advanced by all idle threads at once: up to a bound on the rank, every
     // iterator delivers its cofacets into a buffer, and the reduction then
-    // continues from the buffers. The bound is chosen so that a window passes
-    // about an eighth of the entries passed so far, which limits the work lost if
-    // the pivot is found before the bound.
+    // continues from the buffers. An iterator created inside a window is walked
+    // only up to the bound; the next window continues from there. The bound is
+    // chosen so that a window passes about 1/32 of the entries passed so far
+    // (WIN_SHIFT), which limits the work lost if the pivot is found before the
+    // bound.
     //
     // Horizon (dimension 1). The horizon is fixed while the threads reduce
     // columns. A column whose remaining cofacets all lie beyond the horizon is
-    // set aside with its working state. When no other column is left, the
-    // horizon moves, the new columns (which come first in the reduction order)
-    // are reduced, and the columns set aside are continued. Nothing is reduced
-    // again: a pivot found below the horizon is not affected by later edges.
+    // set aside: the simplices of its working column are kept. When no other
+    // column is left, the horizon moves, the new columns (which come first in the
+    // reduction order) are reduced, and the columns set aside are continued from
+    // the coboundaries of their simplices beyond the old horizon. Nothing is
+    // reduced again: a pivot found below the horizon is not affected by later
+    // edges.
 
     static inline void cpu_relax() { _mm_pause(); }
 
@@ -2267,15 +2268,16 @@ struct Engine {
         index_t lastC = -1;
 #endif
     };
-    void relocate_col(Col* c, const std::vector<uint32_t>& off) const {
-        for (size_t id = 0; id < c->npool; ++id) {
-            Stream& s = c->pool[id];
-            for (int i = 0; i < s.q; ++i) s.pos[i] += off[s.v[i]] - nl_off[s.v[i]];
-        }
-    }
-#ifndef NDEBUG
-    void dbg_refresh_col(Col* c) const { dbg_refresh(c->dbg, c->pool.data(), c->npool); }
-#endif
+    // A column set aside at the horizon E: the simplices of its working column, each once. All
+    // cofacets of rank below E are dealt with, so the column is continued from the coboundaries of
+    // these simplices restricted to ranks from E on.
+    struct Parked {
+        int32_t me;
+        rank_t horizon;
+        unsigned long long visits;
+        std::vector<int32_t> verts;
+        std::vector<rank_t> ranks;
+    };
 
     // The streams of a window: taken in chunks by the thread of the column and by idle threads
     struct Job {
@@ -2294,8 +2296,7 @@ struct Engine {
     struct Worker {
         int tid = 0;
         Col* col = nullptr;
-        std::vector<Col*> spare;
-        std::vector<std::unique_ptr<Col>> owned;
+        std::unique_ptr<Col> owned;
         Arena recs;
         Job job;
         std::vector<int32_t> ids, keep;
@@ -2330,25 +2331,21 @@ struct Engine {
         const PivotTable* cleared = nullptr;
         long long lo = 0;                 // the columns [lo, next) are still to be started
         std::atomic<long long> next{0};
-        long long chunk = 1;              // columns a thread takes at a time
-        std::vector<Col*> resume;         // columns set aside at the horizon, to be continued
+        std::vector<Parked> resume;       // columns set aside at the horizon, to be continued
         std::atomic<size_t> nresume{0};
         std::mutex mu;
-        std::vector<Col*> suspended;
+        std::vector<Parked> suspended;
         std::atomic<int> busy{0};         // threads still taking columns
     };
 
-    Col* new_col(Worker& w) {
-        Col* c = new Col;
-        c->arena.resize(threads);
-        w.owned.emplace_back(c);
-        return c;
-    }
     void init_workers() {
         workers.reset(new Worker[threads]);
         for (int t = 0; t < threads; ++t) {
-            workers[t].tid = t;
-            workers[t].col = new_col(workers[t]);
+            Worker& w = workers[t];
+            w.tid = t;
+            w.owned.reset(new Col);
+            w.col = w.owned.get();
+            w.col->arena.resize(threads);
         }
     }
 
@@ -2825,35 +2822,77 @@ struct Engine {
             c.t_all = c.t_win = 0;
             return;
         }
+        w.t_wins += c.t_win;
+        c.t_all = c.t_win = 0;
 #else
         if (run_column(w, D) == DONE) return;
 #endif
         WORK(suspensions);
-        for (std::vector<BufHead>& a : w.col->arena) a.clear();  // all buffered heads lie below the horizon and are used
-        {
-            std::lock_guard<std::mutex> lk(D.mu);
-            D.suspended.push_back(w.col);
+        // set the column aside: keep its simplices, each once, and give up its streams
+        Col& s = *w.col;
+        const int q = D.q;
+        Parked p;
+        p.me = s.me;
+        p.horizon = (rank_t)E;
+        p.visits = s.visits;
+        std::sort(s.vlist.begin(), s.vlist.end());
+        for (size_t i = 0; i < s.vlist.size();) {
+            size_t u = i;
+            while (u < s.vlist.size() && s.vlist[u].first == s.vlist[i].first) ++u;
+            if ((u - i) & 1) {
+                const uint32_t at = s.vlist[i].second;
+                p.verts.insert(p.verts.end(), &s.vbuf[(size_t)at * q], &s.vbuf[(size_t)at * q] + q);
+                p.ranks.push_back(s.vbufr[at]);
+            }
+            i = u;
         }
-        if (w.spare.empty())
-            w.col = new_col(w);
-        else {
-            w.col = w.spare.back();
-            w.spare.pop_back();
+        std::lock_guard<std::mutex> lk(D.mu);
+        D.suspended.push_back(std::move(p));
+    }
+    // continue a column that was set aside at an earlier horizon
+    void resume_column(Worker& w, Dim& D, const Parked& p) {
+        const int q = D.q;
+        Col& c = *w.col;
+        c.npool = 0;
+        c.heap.clear();
+        c.me = p.me;
+        c.first_pivot = false;
+        c.wB = -1;
+        c.visits = c.v_last = p.visits;
+        c.K_last = p.horizon;
+        for (std::vector<BufHead>& a : c.arena) a.clear();
+#ifndef NDEBUG
+        c.lastK = p.horizon - 1;
+        c.lastC = std::numeric_limits<index_t>::max();
+#endif
+        c.vbuf = p.verts;
+        c.vbufr = p.ranks;
+        c.vlist.clear();
+        for (size_t i = 0; i < p.ranks.size(); ++i) {
+            const int32_t* xv = &p.verts[i * q];
+            c.vlist.push_back({cns_of(xv, q, B), (uint32_t)i});
+            // only cofacets of rank at least p.horizon
+            const int id = make_stream(c, xv, q, p.ranks[i], p.horizon - 1, std::numeric_limits<index_t>::max(), 0, -1,
+                                       FIRST_STEPS);
+            if (id >= 0) c.heap.push({c.pool[id].hK, id, c.pool[id].hC});
         }
     }
     void column_loop(Worker& w, Dim& D) {
         for (;;) {
-            const long long hi = D.next.fetch_sub(D.chunk);
+            // One column at a time towards the end: the last columns are the classes born first,
+            // which are often the expensive ones, and no thread should hold several of them.
+            const long long chunk =
+                std::max<long long>(1, std::min<long long>(COL_CHUNK, (D.next.load() - D.lo) / (64 * threads)));
+            const long long hi = D.next.fetch_sub(chunk);
             if (hi <= D.lo) break;
-            const long long lo = std::max(D.lo, hi - D.chunk);
+            const long long lo = std::max(D.lo, hi - chunk);
             for (long long ci = hi; ci-- > lo;)
                 if (start_column(w, D, (size_t)ci)) finish_column(w, D);
         }
         for (;;) {
             const size_t k = D.nresume.fetch_add(1);
             if (k >= D.resume.size()) break;
-            w.spare.push_back(w.col);
-            w.col = D.resume[k];
+            resume_column(w, D, D.resume[k]);
             finish_column(w, D);
         }
     }
@@ -2880,8 +2919,6 @@ struct Engine {
         for (;;) {
             D.cv = cv.data();
             D.cr = cr.data();
-            // few columns: smaller portions, so that every thread gets some
-            D.chunk = std::max<long long>(1, std::min<long long>(COL_CHUNK, (D.next.load() - D.lo) / (8 * threads)));
             D.busy.store(threads);
             team->run([&](int t) {
                 Worker& w = workers[t];
@@ -2910,11 +2947,8 @@ struct Engine {
                 if (b < 0) break;
                 extend_to(b + 1);
                 assert(bdone == NB || columns_beyond() < 0);
-            } else {
-                reloc = D.suspended;
+            } else
                 extend_horizon();
-                reloc.clear();
-            }
             // the columns that appeared come first in the reduction order
             const size_t before = ncols;
             for (size_t i = before; i < crit_edges.size(); ++i) {
