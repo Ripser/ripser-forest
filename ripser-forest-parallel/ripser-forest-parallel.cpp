@@ -161,6 +161,9 @@ static inline uint32_t tie_hash(uint32_t pair) {
 #ifndef WIN_SHIFT
 #define WIN_SHIFT 5
 #endif
+#ifndef SPIN_MICROSECONDS
+#define SPIN_MICROSECONDS 300
+#endif
 
 #ifdef COUNT_WORK
 #define WORK_FIELDS(X)                                                                                   \
@@ -2255,6 +2258,9 @@ struct Engine {
         unsigned long long visits = 0, v_last = 0;  // list entries passed in this column, and when the last window began
         rank_t K_last = 0;                          // rank at which the last window began
         std::vector<std::vector<BufHead>> arena;    // per thread: the heads it found in the windows of this column
+#ifdef PHASE_TIMES
+        double t_all = 0, t_win = 0;  // time spent on this column, and in its windows
+#endif
 #ifndef NDEBUG
         Dbg dbg;
         rank_t lastK = -1;
@@ -2293,6 +2299,10 @@ struct Engine {
         Arena recs;
         Job job;
         std::vector<int32_t> ids, keep;
+#ifdef PHASE_TIMES
+        // all columns of this thread: time, time in windows; the column with the most time outside windows
+        double t_cols = 0, t_wins = 0, top_seq = 0, top_win = 0, t_help = 0;
+#endif
         char pad[64];
     };
     std::unique_ptr<Worker[]> workers;
@@ -2320,6 +2330,7 @@ struct Engine {
         const PivotTable* cleared = nullptr;
         long long lo = 0;                 // the columns [lo, next) are still to be started
         std::atomic<long long> next{0};
+        long long chunk = 1;              // columns a thread takes at a time
         std::vector<Col*> resume;         // columns set aside at the horizon, to be continued
         std::atomic<size_t> nresume{0};
         std::mutex mu;
@@ -2524,10 +2535,13 @@ struct Engine {
         WORK_ADD(window_streams, J.done.load());
         WORK_ADD(window_entries, e);
     }
-    // a thread without a column: help with the windows of the others until all columns are done
+    // A thread without a column: help with the windows of the others until all columns are done.
+    // Between windows it spins for SPIN_MICROSECONDS, then sleeps until the next window is posted.
     void help(Worker& w, Dim& D) {
+        typedef std::chrono::steady_clock clock;
         idle.fetch_add(1);
-        for (int spins = 0;;) {
+        clock::time_point last = clock::now();
+        for (unsigned spins = 0;;) {
             const unsigned e = hepoch.load();
             if (D.busy.load() == 0) break;
             bool did = false;
@@ -2539,22 +2553,21 @@ struct Engine {
                 J.active.fetch_sub(1);
             }
             if (did) {
+                last = clock::now();
                 spins = 0;
                 continue;
             }
-            if (++spins < 2000) {
-                cpu_relax();
-                continue;
-            }
-            if (spins < 2100) {
-                std::this_thread::yield();
+            cpu_relax();
+            if (++spins & 63) continue;
+            if (clock::now() - last < std::chrono::microseconds(SPIN_MICROSECONDS)) {
+                if (threads > (int)std::thread::hardware_concurrency()) std::this_thread::yield();
                 continue;
             }
             std::unique_lock<std::mutex> lk(hmu);
             hsleep.fetch_add(1);
             hcv.wait(lk, [&] { return hepoch.load() != e; });
             hsleep.fetch_sub(1);
-            spins = 0;
+            last = clock::now();
         }
         idle.fetch_sub(1);
     }
@@ -2665,7 +2678,13 @@ struct Engine {
                     }
                     if (h.hK > c.wB && want_window(c)) {
                         c.heap.push({h.hK, s0, h.hC});
+#ifdef PHASE_TIMES
+                        const double t0 = now();
+#endif
                         window(w, c, h.hK, q);
+#ifdef PHASE_TIMES
+                        c.t_win += now() - t0;
+#endif
                         continue;
                     }
                     const unsigned long long p0 = pos_sum(h);
@@ -2788,9 +2807,27 @@ struct Engine {
             c.first_pivot = false;
         }
     }
+#ifdef PHASE_TIMES
+    static double now() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+#endif
     // run the working column of w; at the horizon it is set aside
     void finish_column(Worker& w, Dim& D) {
+#ifdef PHASE_TIMES
+        const double t0 = now();
+        const Status st = run_column(w, D);
+        Col& c = *w.col;
+        c.t_all += now() - t0;
+        if (st == DONE) {
+            w.t_wins += c.t_win;
+            if (c.t_all - c.t_win > w.top_seq) w.top_seq = c.t_all - c.t_win, w.top_win = c.t_win;
+            c.t_all = c.t_win = 0;
+            return;
+        }
+#else
         if (run_column(w, D) == DONE) return;
+#endif
         WORK(suspensions);
         for (std::vector<BufHead>& a : w.col->arena) a.clear();  // all buffered heads lie below the horizon and are used
         {
@@ -2806,9 +2843,9 @@ struct Engine {
     }
     void column_loop(Worker& w, Dim& D) {
         for (;;) {
-            const long long hi = D.next.fetch_sub(COL_CHUNK);
+            const long long hi = D.next.fetch_sub(D.chunk);
             if (hi <= D.lo) break;
-            const long long lo = std::max(D.lo, hi - COL_CHUNK);
+            const long long lo = std::max(D.lo, hi - D.chunk);
             for (long long ci = hi; ci-- > lo;)
                 if (start_column(w, D, (size_t)ci)) finish_column(w, D);
         }
@@ -2843,12 +2880,24 @@ struct Engine {
         for (;;) {
             D.cv = cv.data();
             D.cr = cr.data();
+            // few columns: smaller portions, so that every thread gets some
+            D.chunk = std::max<long long>(1, std::min<long long>(COL_CHUNK, (D.next.load() - D.lo) / (8 * threads)));
             D.busy.store(threads);
             team->run([&](int t) {
                 Worker& w = workers[t];
+#ifdef PHASE_TIMES
+                const double t0 = now();
+#endif
                 column_loop(w, D);
                 if (D.busy.fetch_sub(1) == 1) wake_helpers();
+#ifdef PHASE_TIMES
+                const double t1 = now();
+                w.t_cols += t1 - t0;
+#endif
                 help(w, D);
+#ifdef PHASE_TIMES
+                w.t_help += now() - t1;
+#endif
             });
             WORK(stages);
             if (!horizon) break;
@@ -2902,6 +2951,24 @@ struct Engine {
             if (death > birth) out.bar(birth, death);
         }
         for (int t = 0; t < threads; ++t) workers[t].recs.clear();
+#ifdef PHASE_TIMES
+        {
+            // time in columns and in their windows (all threads), the column with the most time
+            // outside its windows, and the time of the threads without a column
+            double cols = 0, wins = 0, seq = 0, seqwin = 0, hlp = 0;
+            for (int t = 0; t < threads; ++t) {
+                Worker& w = workers[t];
+                cols += w.t_cols;
+                wins += w.t_wins;
+                hlp += w.t_help;
+                if (w.top_seq > seq) seq = w.top_seq, seqwin = w.top_win;
+                w.t_cols = w.t_wins = w.top_seq = w.top_win = w.t_help = 0;
+            }
+            fprintf(stderr, "PAR dim %d: thread time with columns %.4f, of which in windows %.4f; the column with the "
+                            "most time outside its windows: %.4f outside, %.4f inside; thread time without a column "
+                            "%.4f\n", dim, cols, wins, seq, seqwin, hlp);
+        }
+#endif
     }
 
     void compute() {
