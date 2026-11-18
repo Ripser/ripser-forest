@@ -1,0 +1,131 @@
+"""Randomized check of the reduction of dimension 1 step by step (the sweeps of ripser-forest).
+
+A sweep continues the reduction of the same column, so ripser-forest must write the same output,
+byte for byte, wherever its sweeps take over, and in particular the output of --sweep never,
+which keeps the coboundary streams. The inputs are those of check_parallel.py: small random
+inputs with many ties (small-integer and two-valued dissimilarities with zero entries, all
+distances equal, lattices, circles with duplicated points, rounded samples of the sphere, generic
+point clouds) in homology dimensions 1 to 4, with or without a threshold, in the four tie orders
+and with three settings of the horizon, and a few larger point clouds. The small inputs run in
+the assertion build, which checks by brute force
+- in every step of a sweep, whether some triangle of the step has coefficient 1 in the coboundary
+  of the working column,
+- that every triangle that a sweep finds with coefficient 1 is critical,
+- every reduction column of dimension 1, found by a sweep or not: its coboundary must be 0 on
+  every triangle before its pivot and 1 on the pivot.
+Each input is run with the sweep taking over at once (--sweep 0), after 2, 5, 16 and 64 streams,
+at the default, and never.
+
+Usage: python3 -I check_sweep.py FOREST FOREST_ASSERT [cases] [seed]
+"""
+import os, subprocess, sys, tempfile
+import numpy as np
+
+forest, forest_assert = sys.argv[1:3]
+cases = int(sys.argv[3]) if len(sys.argv) > 3 else 160
+rng = np.random.default_rng(int(sys.argv[4]) if len(sys.argv) > 4 else 18112026)
+tmp = os.path.join(tempfile.mkdtemp(), 'input.bin')
+TIES = ['increasing', 'decreasing', 'random', 'lexicographic']
+
+
+def euclidean(P):
+    return np.sqrt(((P[:, None, :] - P[None, :, :]) ** 2).sum(-1))
+
+
+def instance(i):
+    kind = i % 8
+    if kind == 0:                                   # generic point cloud
+        n = int(rng.integers(5, 60))
+        D = euclidean(rng.normal(size=(n, int(rng.integers(2, 5)))))
+    elif kind == 1:                                 # small integers
+        n = int(rng.integers(5, 40))
+        D = rng.integers(1, 4, (n, n)).astype(float)
+    elif kind == 2:                                 # two values
+        n = int(rng.integers(5, 32))
+        D = np.where(rng.random((n, n)) < 0.6, 1.0, 2.0)
+    elif kind == 3:                                 # lattice
+        a, b = int(rng.integers(2, 9)), int(rng.integers(2, 9))
+        P = np.array([(x, y) for x in range(a) for y in range(b)], float)
+        D = euclidean(P[rng.permutation(len(P))])
+    elif kind == 4:                                 # circle with duplicated points
+        n = int(rng.integers(6, 90))
+        t = np.sort(rng.integers(0, max(4, n // 2), n)) * 2 * np.pi / max(4, n // 2)
+        D = euclidean(np.stack([np.cos(t), np.sin(t)], 1))
+    elif kind == 5:                                 # rounded sphere sample, word boundaries
+        n = int(rng.choice([63, 64, 65, 66]))
+        P = rng.normal(size=(n, 3))
+        D = np.round(euclidean(P / np.linalg.norm(P, axis=1, keepdims=True)), 1)
+    elif kind == 6:                                 # zero entries
+        n = int(rng.integers(5, 30))
+        D = rng.integers(0, 3, (n, n)).astype(float)
+    else:                                           # all distances equal
+        n = int(rng.integers(4, 12))
+        D = np.ones((n, n))
+    D = np.tril(D, -1)
+    D = D + D.T
+    n = len(D)
+    dim = int(rng.integers(1, 5)) if n <= 30 else int(rng.integers(1, 4)) if n <= 66 else int(rng.integers(1, 3))
+    off = D[np.tril_indices(n, -1)]
+    threshold = None if rng.random() < 0.3 else float(np.quantile(off, float(rng.choice([0.15, 0.3, 0.5, 0.8, 1.0]))))
+    return D.astype('f'), dim, threshold
+
+
+def write(D):
+    D[np.tril_indices(len(D), -1)].astype('<f4').tofile(tmp)
+
+
+def run(cmd):
+    p = subprocess.run(cmd, capture_output=True, timeout=1200)
+    return p.returncode, p.stdout, p.stderr.decode(errors='replace')
+
+
+def compare(i, what, args, binary, settings):
+    rc, reference, err = run([forest, '--sweep', 'never'] + args + [tmp])
+    if rc:
+        sys.exit(f'ripser-forest --sweep never failed on {what} {i}: {err[-1500:]}')
+    for after in settings:
+        option = ['--sweep', after] if after else []          # '': the default
+        rc, out, err = run([binary] + option + args + [tmp])
+        if rc or out != reference:
+            keep = os.path.abspath(f'sweep-failure-{what}-{i}.bin')
+            os.replace(tmp, keep)
+            sys.exit(f'FAIL {what} {i}: {os.path.basename(binary)} {" ".join(option + args)} rc={rc}, '
+                     f'input kept at {keep}\n{err[-1500:]}')
+    return len(settings)
+
+
+runs = 0
+for i in range(cases):
+    D, dim, threshold = instance(i)
+    write(D)
+    args = ['--format', 'binary', '--dim', str(dim), '--ties', TIES[(i // 8) % 4]]
+    if threshold is not None:
+        args += ['--threshold', repr(threshold)]
+    args += [[], ['--horizon', '0'], ['--horizon', '0.01']][i % 3]
+    runs += compare(i, 'case', args, forest_assert, ['0', '2', '5', '16', '64', '', 'never'])
+
+large = 0
+for i in range(max(1, cases // 20)):
+    kind = i % 4
+    if kind == 0:                                   # points near a sphere
+        P = rng.normal(size=(int(rng.integers(100, 180)), 3))
+        D, dim = euclidean(P / np.linalg.norm(P, axis=1, keepdims=True) + 0.05 * rng.normal(size=P.shape)), 2
+    elif kind == 1:                                 # uniform points in the square
+        D, dim = euclidean(rng.random((int(rng.integers(300, 600)), 2))), 1
+    elif kind == 2:                                 # points near a circle: one class that lives long
+        t = rng.random(int(rng.integers(150, 300))) * 2 * np.pi
+        D, dim = euclidean(np.stack([np.cos(t), np.sin(t)], 1) + 0.1 * rng.normal(size=(len(t), 2))), 1
+    else:                                           # random dissimilarities: many pivots owned by other columns
+        n = int(rng.integers(100, 180))
+        D, dim = rng.random((n, n)), 1
+    D = np.tril(D, -1)
+    D = (D + D.T).astype('f')
+    write(D)
+    args = ['--format', 'binary', '--dim', str(dim)]
+    if kind == 0:
+        args += ['--threshold', repr(float(np.quantile(D[np.tril_indices(len(D), -1)], 0.5)))]
+    runs += compare(i, 'large', args, forest, ['0', '8', '', '1024'])
+    large += 1
+
+print(f'PASS {cases} small and {large} larger random inputs, {runs} runs: ripser-forest writes the output of '
+      f'--sweep never wherever its sweeps take over.')

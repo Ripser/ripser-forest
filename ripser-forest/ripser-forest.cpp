@@ -1,12 +1,12 @@
 /*
  ripser-forest: Ripser's cohomology algorithm restricted to the critical cells
- of the edge-block generation forest (F2 coefficients).
+ of the generation forest of the edge-lexicographic order (F2 coefficients).
 
  Order. Edges are ranked by (length, CNS index); --ties decreasing, random or
  lexicographic breaks ties between equal lengths differently. A simplex is keyed by
  (rank of its maximal edge, dimension, CNS index); this refines the diameter
- filtration. The block of an edge e consists of e u S with S a clique of
- common neighbours of e through strictly earlier edges. In each block, the
+ filtration. The step of an edge e consists of e u S with S a clique of
+ common neighbours of e through strictly earlier edges. In each step, the
  generation forest adds vertices below the current minimum residual vertex;
  the first child of a node is its apparent cofacet, so every simplex of
  positive dimension is lower (paired with its first child), upper (a first
@@ -27,14 +27,39 @@
  coboundary is a radix heap of stream heads (keys never decrease within a
  column).
 
+ Dimension 1, step by step. A column of dimension 1 starts with streams, one
+ for each simplex added to the working column. When a stream has to be walked
+ further and the column has at least 32 streams (--sweep N; --sweep never
+ keeps the streams), the streams are given up, and the reduction goes through
+ the edges in order of rank (a sweep). Let f be the working column, a set of
+ edges whose coboundary is 0 on all triangles of the earlier steps, and let
+ e = {a, b} be the next edge. The triangles of its step are e + {w} for the
+ common neighbours w of a and b through earlier edges, in increasing order of
+ w.
+ - The first of them, with the smallest such w = p, is the apparent cofacet of
+   e. Its coefficient in the coboundary of f is f(e) + f(ap) + f(bp). If it is
+   1, the reduction by this apparent cofacet adds e to f.
+ - The coefficient of e + {w} is then c(w) = f(e) + f(aw) + f(bw). If w and x
+   are joined by an earlier edge, then c(w) = c(x), because the coboundary of f
+   is 0 on the earlier triangles {a, w, x} and {b, w, x}. Hence the first w
+   with c(w) = 1 has no neighbour below it among the common earlier neighbours
+   of a and b, and it is not p: the triangle e + {w} is critical. It is the
+   pivot unless another column owns it; then the reduction column of that
+   column is added to f, and the search goes on behind w.
+ f is kept as a bitset matrix (bit w of row v is f(vw)) next to a bitset matrix
+ of the earlier edges, whose rows are brought up to date from the neighbour
+ lists when they are used. Three bit tests decide whether e joins f, and one
+ pass over the rows of a and b in the two matrices tells whether some c(w) is
+ 1. A step in which f has no edge at a or b needs no work.
+
  Horizon (dimension 1). Cohomology only looks at cofacets up to the death of
  each class, and the columns of dimension 1 are the edges without a common
  earlier neighbour (relative neighbourhood graph minus the spanning tree).
  Edges are therefore ranked, listed and classified only up to a horizon (an
  eighth of the edges at first), which moves on demand when a coboundary walk
- reaches it. After the reduction, every edge beyond the final horizon is shown
- to have a common earlier neighbour; otherwise its columns are included and
- the dimension is reduced again.
+ or a sweep reaches it. After the reduction, every edge beyond the final
+ horizon is shown to have a common earlier neighbour; otherwise its columns
+ are included and the dimension is reduced again.
 */
 
 #include <algorithm>
@@ -110,6 +135,11 @@ static const int MAXSIB = 8;
 #ifndef TIE_ORDER
 #define TIE_ORDER 0
 #endif
+// Number of streams of a column of dimension 1 from which the reduction goes on step by step
+// (--sweep N; -1: never).
+#ifndef SWEEP_AFTER
+#define SWEEP_AFTER 32
+#endif
 static int tie_order = TIE_ORDER;
 // hash of an edge, given as (larger vertex << 16 | smaller vertex)
 static inline uint32_t tie_hash(uint32_t pair) {
@@ -128,19 +158,24 @@ static inline uint32_t tie_hash(uint32_t pair) {
 struct Work {
     unsigned long long columns = 0, streams = 0, heads = 0, lower_skipped = 0, group2_visits = 0,
                        group1_scans = 0, apparent_reductions = 0, collisions = 0, readds = 0, pairs = 0,
-                       classify_scans = 0, critical_cells = 0, emergent = 0;
+                       classify_scans = 0, critical_cells = 0, emergent = 0, sweeps = 0, sweep_steps = 0,
+                       sweep_touched = 0, sweep_half = 0, sweep_tests = 0, sweep_flips = 0, sweep_graph = 0;
     ~Work() {
         fprintf(stderr,
                 "WORK {\"columns\":%llu,\"streams\":%llu,\"heads\":%llu,\"lower_skipped\":%llu,"
                 "\"group2_visits\":%llu,\"group1_scans\":%llu,\"apparent_reductions\":%llu,\"collisions\":%llu,"
                 "\"readds\":%llu,\"pairs\":%llu,\"classify_scans\":%llu,\"critical_cells\":%llu,"
-                "\"emergent\":%llu}\n",
+                "\"emergent\":%llu,\"sweeps\":%llu,\"sweep_steps\":%llu,\"sweep_touched\":%llu,"
+                "\"sweep_half\":%llu,\"sweep_tests\":%llu,\"sweep_flips\":%llu,\"sweep_graph\":%llu}\n",
                 columns, streams, heads, lower_skipped, group2_visits, group1_scans, apparent_reductions,
-                collisions, readds, pairs, classify_scans, critical_cells, emergent);
+                collisions, readds, pairs, classify_scans, critical_cells, emergent, sweeps, sweep_steps,
+                sweep_touched, sweep_half, sweep_tests, sweep_flips, sweep_graph);
     }
 } work;
+#define WORK_ADD(x, k) (work.x += (k))
 #else
 #define WORK(x) ((void)0)
+#define WORK_ADD(x, k) ((void)0)
 #endif
 
 static inline int ctz64(uint64_t x) { return __builtin_ctzll(x); }
@@ -225,7 +260,7 @@ struct Engine {
     hvec<int32_t> partner;  // per edge: min C_e, or -1
     hvec<uint8_t> mst;
     Binomial B;
-    // critical cells by dimension (vertices ascending, block rank)
+    // critical cells by dimension (vertices ascending, rank of the step)
     std::vector<std::vector<int32_t>> crit_v;
     std::vector<std::vector<rank_t>> crit_r;
 
@@ -926,7 +961,7 @@ struct Engine {
     // ------------------------------------------------------------------
     // Lazy coboundary streams (upper and critical cofacets only)
     // ------------------------------------------------------------------
-    // The cofacets rho u {w} in the block of rho (key rank R) form group 1;
+    // The cofacets rho u {w} in the step of rho (key rank R) form group 1;
     // every other cofacet has a maximal edge {v_i, w} of rank K > R and is
     // found in the rank-sorted neighbour list of exactly one vertex v_i.
     // Each list is walked independently and only as far as needed: a list
@@ -1438,8 +1473,8 @@ struct Engine {
     }
 
     // new stream for the coboundary of rho, restricted to keys > (sK, sC);
-    // g1start: first vertex to consider in rho's own block; steps: entries of
-    // the first walk of each list
+    // g1start: first vertex to consider in the step of rho; steps: number of
+    // entries of the first walk of each list
     int make_stream(const int32_t* v, int q, rank_t R, rank_t sK, index_t sC, int g1start = 0, int ap = -1,
                     int steps = MIN_STEPS) {
         WORK(streams);
@@ -1600,6 +1635,277 @@ struct Engine {
     // moves invalidates the reduction so far: stop, and reduce again.
     size_t crit_limit = SIZE_MAX;
 
+    // ------------------------------------------------------------------
+    // Dimension 1: following a working column edge by edge
+    // ------------------------------------------------------------------
+    struct Sweep {
+        std::vector<uint64_t> F;        // the working column: bit w of row v is set iff {v, w} is in it
+        std::vector<int32_t> deg;       // number of edges of the working column at each vertex
+        std::vector<int32_t> rows;      // rows of F written in this sweep
+        std::vector<uint8_t> inrows;
+        // The graph of the earlier edges, row by row and only where it is asked for: row v of G holds
+        // the first gcount[v] entries of the neighbour list of v, which is sorted by rank.
+        std::vector<uint64_t> G;
+        std::vector<uint32_t> gcount;
+        std::vector<int32_t> glo, ghi;  // range of the words of row v that have ever been nonzero
+#ifndef NDEBUG
+        index_t dbg_done = -1;          // first step: the triangles with index <= dbg_done are dealt with
+#endif
+    };
+    Sweep sw;
+    long long sweep_after = SWEEP_AFTER;  // streams of a column of dimension 1 before the sweep takes over (-1: never)
+
+    // is {u, v} in the working column? (Fu: row u of F)
+    static inline bool sweep_has(const uint64_t* Fu, int v) { return ((Fu[v >> 6] >> (v & 63)) & 1) != 0; }
+    // add the edge {u, v} to the working column, or remove it
+    inline void sweep_flip(int u, int v) {
+        Sweep& S = sw;
+        WORK(sweep_flips);
+        uint64_t& x = S.F[(size_t)u * W + (v >> 6)];
+        const uint64_t m = (uint64_t)1 << (v & 63);
+        x ^= m;
+        const int d = (x & m) ? 1 : -1;
+        S.deg[u] += d;
+        S.deg[v] += d;
+        S.F[(size_t)v * W + (u >> 6)] ^= (uint64_t)1 << (u & 63);
+        if (!S.inrows[u]) S.inrows[u] = 1, S.rows.push_back(u);
+        if (!S.inrows[v]) S.inrows[v] = 1, S.rows.push_back(v);
+    }
+    // row v of G as the set of the first cnt neighbours in the list of v
+    inline const uint64_t* sweep_row(int v, uint32_t cnt) {
+        Sweep& S = sw;
+        uint64_t* row = &S.G[(size_t)v * W];
+        uint32_t c = S.gcount[v];
+        if (c == cnt) return row;
+        const uint64_t* list = &nl[nl_off[v]];
+        WORK_ADD(sweep_graph, c < cnt ? cnt - c : c - cnt);
+        if (c < cnt) {
+            int lo = S.glo[v], hi = S.ghi[v];
+            for (; c < cnt; ++c) {
+                const int w = (int)(list[c] & 0xffff);
+                row[w >> 6] |= (uint64_t)1 << (w & 63);
+                lo = std::min(lo, w >> 6);
+                hi = std::max(hi, w >> 6);
+            }
+            S.glo[v] = lo;
+            S.ghi[v] = hi;
+        } else
+            while (c > cnt) {
+                const int w = (int)(list[--c] & 0xffff);
+                row[w >> 6] &= ~((uint64_t)1 << (w & 63));
+            }
+        S.gcount[v] = cnt;
+        return row;
+    }
+    // row v of G holds the first cnt neighbours in the list of v, and w is the next one: add it
+    inline void sweep_row_next(int v, int w, uint32_t cnt) {
+        Sweep& S = sw;
+        if (S.gcount[v] != cnt) return;
+        WORK(sweep_graph);
+        S.G[(size_t)v * W + (w >> 6)] |= (uint64_t)1 << (w & 63);
+        S.glo[v] = std::min(S.glo[v], w >> 6);
+        S.ghi[v] = std::max(S.ghi[v], w >> 6);
+        S.gcount[v] = cnt + 1;
+    }
+    // the working column as a list: every edge once
+    void sweep_support(std::vector<std::pair<index_t, uint32_t>>& vlist, std::vector<int32_t>& vbuf,
+                       std::vector<rank_t>& vbufr) const {
+        const Sweep& S = sw;
+        vlist.clear();
+        vbuf.clear();
+        vbufr.clear();
+        for (int u : S.rows) {
+            const uint64_t* Fu = &S.F[(size_t)u * W];
+            for (int s = u >> 6; s < W; ++s) {
+                uint64_t bits = Fu[s];
+                if (s == (u >> 6)) bits &= ~(((uint64_t)2 << (u & 63)) - 1);
+                for (; bits; bits &= bits - 1) {
+                    const int v = s * 64 + ctz64(bits);
+                    vlist.push_back({B(u, 1) + B(v, 2), (uint32_t)vbufr.size()});
+                    vbuf.push_back(u);
+                    vbuf.push_back(v);
+                    vbufr.push_back(rk(u, v));
+                }
+            }
+        }
+    }
+
+    enum SweepResult { SWEEP_PIVOT, SWEEP_NONE, SWEEP_RESTART };
+    // Continue the reduction of a column of dimension 1 edge by edge. On entry the working column
+    // f is given by vlist (simplices with odd multiplicity), and its coboundary is 0 on every
+    // triangle whose maximal edge has rank < K0.
+    // SWEEP_PIVOT: the pivot is (pK, pC), and vlist, vbuf and vbufr hold the working column, each
+    // edge once. SWEEP_NONE: the column has no pivot. SWEEP_RESTART: the horizon moved and new
+    // columns appeared (see crit_limit).
+    //
+    // The step of the edge e = {a, b} of rank K, with p the smallest common earlier neighbour of a
+    // and b. The coboundary of f is 0 on the triangles of the earlier steps, so f is a cocycle of
+    // the clique complex of the earlier edges.
+    // 1. The apparent cofacet e + {p} has the coefficient f(e) + f(ap) + f(bp). If it is 1, the
+    //    reduction by this apparent cofacet adds e to f. (In the first step the streams may have
+    //    dealt with some triangles already. Their coefficients are 0 then, and e can be in f.)
+    // 2. The other triangles of the step are e + {w} for the common earlier neighbours w of a and
+    //    b, in increasing order of w, with the coefficient c(w) = f(e) + f(aw) + f(bw). If w and x
+    //    are joined by an earlier edge, then c(w) = c(x), because f is 0 on the coboundaries of the
+    //    earlier triangles {a, w, x} and {b, w, x}. So the first w with c(w) = 1 has no neighbour
+    //    below it among the common earlier neighbours of a and b, and it is not p: the triangle
+    //    e + {w} is critical. It is the pivot of the column unless another column owns it; then the
+    //    reduction column of that column is added to f, which leaves the coefficients before
+    //    e + {w} as they are, and the search goes on behind w.
+    // All edges of f are earlier edges or e, so a step with no edge of f at a or b changes nothing.
+    SweepResult sweep_column(rank_t K0, std::vector<std::pair<index_t, uint32_t>>& vlist, std::vector<int32_t>& vbuf,
+                             std::vector<rank_t>& vbufr, const Hash& pivots, const std::vector<int32_t>& v_verts,
+                             const std::vector<int32_t>& col_vstart, rank_t& pK, index_t& pC) {
+        Sweep& S = sw;
+        WORK(sweeps);
+        if (S.G.empty()) {
+            S.G.assign((size_t)n * W, 0);
+            S.F.assign((size_t)n * W, 0);
+            S.gcount.assign(n, 0);
+            S.glo.assign(n, W);
+            S.ghi.assign(n, -1);
+            S.deg.assign(n, 0);
+            S.inrows.assign(n, 0);
+        }
+        for (int u : S.rows) {
+            std::fill(S.F.begin() + (size_t)u * W, S.F.begin() + (size_t)(u + 1) * W, (uint64_t)0);
+            S.deg[u] = 0;
+            S.inrows[u] = 0;
+        }
+        S.rows.clear();
+        std::sort(vlist.begin(), vlist.end());
+        for (size_t t = 0; t < vlist.size();) {
+            size_t u = t;
+            while (u < vlist.size() && vlist[u].first == vlist[t].first) ++u;
+            if ((u - t) & 1) {
+                const uint32_t at = vlist[t].second;
+                sweep_flip(vbuf[(size_t)at * 2], vbuf[(size_t)at * 2 + 1]);
+            }
+            t = u;
+        }
+        npool = 0;  // the streams of the column are given up
+        for (rank_t K = K0;; ++K) {
+            while ((size_t)K == E) {
+                if (bdone == NB) return SWEEP_NONE;
+                extend_horizon();
+                if (crit_edges.size() > crit_limit) return SWEEP_RESTART;
+            }
+            const int a = elo[K], b = ehi[K], p = partner[K];
+            WORK(sweep_steps);
+            if (p < 0 || !(S.deg[a] | S.deg[b])) continue;  // no triangle, or no edge of f at a or b
+            WORK(sweep_touched);
+            const uint64_t *Fa = &S.F[(size_t)a * W], *Fb = &S.F[(size_t)b * W];
+            // the earlier edges at a and at b are the entries before e in the neighbour lists
+            const uint32_t ca = epos[2 * (size_t)K] - nl_off[a], cb = epos[2 * (size_t)K + 1] - nl_off[b];
+            // 1. the apparent cofacet
+            bool fe = sweep_has(Fa, b);
+            assert(!fe || K == K0);
+            if (fe != (sweep_has(Fa, p) != sweep_has(Fb, p))) {
+                WORK(apparent_reductions);
+                sweep_flip(a, b);
+                fe = !fe;
+            }
+            // 2. is c(w) = 1 for some w? If f has no edge at b, then f(e) = 0 and c(w) = f(aw), and
+            // the question is whether a neighbour of a in f is an earlier neighbour of b.
+            uint64_t any = 0;
+            if (!S.deg[b]) {
+                WORK(sweep_half);
+                const uint64_t* Gb = sweep_row(b, cb);
+                for (int t = S.glo[b]; t <= S.ghi[b]; ++t) any |= Fa[t] & Gb[t];
+            } else if (!S.deg[a]) {
+                WORK(sweep_half);
+                const uint64_t* Ga = sweep_row(a, ca);
+                for (int t = S.glo[a]; t <= S.ghi[a]; ++t) any |= Fb[t] & Ga[t];
+            } else {
+                const uint64_t *Ga = sweep_row(a, ca), *Gb = sweep_row(b, cb);
+                const uint64_t inv = fe ? ~(uint64_t)0 : 0;
+                const int wl = std::max(S.glo[a], S.glo[b]), wh = std::min(S.ghi[a], S.ghi[b]);
+                for (int t = wl; t <= wh; ++t) any |= Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ inv);
+            }
+#ifndef NDEBUG
+            {
+                // the same by the definition, with the rows of G from the ranks
+                uint64_t c = 0;
+                for (int w = 0; w < n; ++w)
+                    if (w != a && w != b && rk(a, w) < K && rk(b, w) < K && (fe != (sweep_has(Fa, w) != sweep_has(Fb, w))))
+                        c = 1;
+                assert((c != 0) == (any != 0));
+            }
+#endif
+            if (!any) {
+                // from the next step on, e is an earlier edge
+                sweep_row_next(a, b, ca);
+                sweep_row_next(b, a, cb);
+                continue;
+            }
+            const uint64_t *Ga = sweep_row(a, ca), *Gb = sweep_row(b, cb);
+            const int wl = std::max(S.glo[a], S.glo[b]), wh = std::min(S.ghi[a], S.ghi[b]);
+            for (int t = wl; t <= wh; ++t) {
+                uint64_t d = Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ (fe ? ~(uint64_t)0 : 0));
+                while (d) {
+                    const int w = t * 64 + ctz64(d);
+                    WORK(sweep_tests);
+                    int32_t x0 = a, x1 = b, x2 = w;
+                    if (w < x0) x2 = x1, x1 = x0, x0 = w;
+                    else if (w < x1) x2 = x1, x1 = w;
+                    const index_t C = B(x0, 1) + B(x1, 2) + B(x2, 3);
+#ifndef NDEBUG
+                    {
+                        const int32_t tri[3] = {x0, x1, x2};
+                        assert(brute_key(tri, 3) == K && brute_type(tri, 3) == CRITICAL);
+                        assert(K != K0 || C > S.dbg_done);
+                    }
+#endif
+                    const int32_t j = pivots.get(C);
+                    if (j < 0) {
+                        sweep_support(vlist, vbuf, vbufr);
+                        pK = K;
+                        pC = C;
+                        return SWEEP_PIVOT;
+                    }
+                    WORK(collisions);
+                    for (int32_t i = col_vstart[j]; i < col_vstart[j + 1]; ++i)
+                        sweep_flip(v_verts[(size_t)i * 2], v_verts[(size_t)i * 2 + 1]);
+                    fe = sweep_has(Fa, b);
+                    d = Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ (fe ? ~(uint64_t)0 : 0)) & ~(((uint64_t)2 << (w & 63)) - 1);
+                }
+            }
+            sweep_row_next(a, b, ca);
+            sweep_row_next(b, a, cb);
+        }
+    }
+#ifndef NDEBUG
+    // A reduction column of dimension 1 with pivot (pK, pC), as m edges: its coboundary is 0 on
+    // every triangle before the pivot and 1 on the pivot, which is critical (brute force over the
+    // triangles that contain one of the edges).
+    void dbg_check_cocycle(const int32_t* edges, size_t m, rank_t pK, index_t pC) const {
+        std::vector<uint8_t> f((size_t)n * n, 0);
+        for (size_t i = 0; i < m; ++i) {
+            const int u = edges[2 * i], v = edges[2 * i + 1];
+            assert(u < v && !f[(size_t)u * n + v]);
+            f[(size_t)u * n + v] = f[(size_t)v * n + u] = 1;
+        }
+        bool pivot_seen = false;
+        for (size_t i = 0; i < m; ++i)
+            for (int w = 0; w < n; ++w) {
+                int32_t tri[3] = {edges[2 * i], edges[2 * i + 1], w};
+                if (w == tri[0] || w == tri[1]) continue;
+                std::sort(tri, tri + 3);
+                const rank_t K = brute_key(tri, 3);
+                if (K == RINF) continue;
+                const index_t C = cns_of(tri, 3, B);
+                const int coefficient = f[(size_t)tri[0] * n + tri[1]] ^ f[(size_t)tri[0] * n + tri[2]] ^
+                                        f[(size_t)tri[1] * n + tri[2]];
+                if (K == pK && C == pC) {
+                    assert(coefficient == 1 && brute_type(tri, 3) == CRITICAL);
+                    pivot_seen = true;
+                } else
+                    assert(!coefficient || key_less(pK, pC, K, C));
+            }
+        assert(pivot_seen);
+    }
+#endif
+
     void reduce_dimension(int dim, const std::vector<int32_t>& cv, const std::vector<rank_t>& cr,
                           const Hash& cleared, Hash& pivots) {
         {
@@ -1642,6 +1948,10 @@ struct Engine {
             if (id >= 0) hpush(id);
             const value_t birth = elen[sr];
             bool first_pivot = true;
+#ifndef NDEBUG
+            rank_t doneK = -1;  // the last key taken from the heap: all keys up to it are dealt with
+            index_t doneC = -1;
+#endif
             for (;;) {
                 // pop the minimal key with odd multiplicity
                 bool found = false;
@@ -1653,6 +1963,24 @@ struct Engine {
                     const int s0 = hpop();
                     Stream& h = pool[s0];
                     if (h.hC < 0) {
+                        if (q == 2 && sweep_after >= 0 && (long long)npool >= sweep_after) {
+                            // The working column is large and a stream would have to be walked
+                            // further: follow the column edge by edge instead. Every key in the
+                            // heap has rank at least h.hK, so the coboundary of the working column
+                            // is 0 on the triangles of the earlier steps.
+#ifndef NDEBUG
+                            sw.dbg_done = h.hK == doneK ? doneC : -1;
+#endif
+                            const SweepResult r =
+                                sweep_column(h.hK, vlist, vbuf, vbufr, pivots, v_verts, col_vstart, pK, pC);
+                            if (r == SWEEP_RESTART) return;
+                            heap.clear();
+                            if (r == SWEEP_PIVOT) {
+                                found = true;
+                                ptype = CRITICAL;
+                            }
+                            break;
+                        }
                         // lower bound: walk only as far as the next stream requires
                         const rank_t bound = heap.empty() ? RINF - 1 : heap.top().K;
                         refine(h, bound);
@@ -1665,6 +1993,10 @@ struct Engine {
                     }
                     pK = h.hK;
                     pC = h.hC;
+#ifndef NDEBUG
+                    doneK = pK;
+                    doneC = pC;
+#endif
                     if (h.hsrc < 0) {
                         ptype = h.g1t;
                         cns_with(h.v, h.q, h.g1w, ptau);
@@ -1740,7 +2072,7 @@ struct Engine {
                         rho[k++] = ptau[i];
                     }
 #ifndef NDEBUG
-                    // the apparent facet: lower, in block pK, with first child ptau
+                    // the apparent facet: lower, in the step of rank pK, with first child ptau
                     assert(brute_key(rho, q) == pK && brute_type(ptau, q + 1) == UPPER);
                     assert(q == 2 ? partner[pK] == mres : brute_type(rho, q) == LOWER);
 #endif
@@ -1772,6 +2104,11 @@ struct Engine {
                     t = u;
                 }
                 col_vstart.push_back((int32_t)v_rank.size());
+#ifndef NDEBUG
+                if (q == 2)
+                    dbg_check_cocycle(&v_verts[(size_t)col_vstart[col] * 2],
+                                      (size_t)(col_vstart[col + 1] - col_vstart[col]), pK, pC);
+#endif
                 break;
             }
         }
@@ -1857,11 +2194,16 @@ int main(int argc, char** argv) {
     int dim_max = 1;
     value_t threshold = std::numeric_limits<value_t>::max();
     double horizon = 0.125;  // initial horizon in dimension 1 (fraction of edges; 0: off)
+    long long sweep = SWEEP_AFTER;  // streams of a column of dimension 1 before the sweep takes over (-1: never)
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--dim") dim_max = atoi(argv[++i]);
         else if (a == "--threshold") threshold = (value_t)atof(argv[++i]);
         else if (a == "--horizon") horizon = atof(argv[++i]);
+        else if (a == "--sweep") {
+            const std::string o = argv[++i];
+            sweep = o == "never" ? -1 : atoll(o.c_str());
+        }
         else if (a == "--ties") {
             const std::string o = argv[++i];
             if (o == "increasing") tie_order = 0;
@@ -1890,6 +2232,7 @@ int main(int argc, char** argv) {
     auto T0 = std::chrono::steady_clock::now();
 #endif
     Engine en;
+    en.sweep_after = sweep;
     {
         // the lower triangle of the distance matrix as float32, read in place
         std::vector<value_t>& D = en.dist;

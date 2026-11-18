@@ -9,9 +9,9 @@ check_tie_orders.py: small-integer and two-valued dissimilarities with zero entr
 distances equal, lattices, circles with duplicated points, rounded samples of the sphere, and
 generic point clouds), in homology dimensions 1 to 4, with or without a threshold, in the four
 tie orders and with different horizons. The stress build has assertions (every cell type and
-every coboundary stream is compared with a brute-force computation), hands out columns two at a
-time and edges three at a time, and uses windows for every column, so that take-overs of pivots,
-windows, and columns set aside at the horizon occur on small inputs. Each input is run with one
+every coboundary stream is compared with a brute-force computation), hands out columns one or two
+at a time and edges three at a time, and uses windows for every column, so that take-overs of
+pivots, windows, and columns set aside at the horizon occur on small inputs. Each input is run with one
 thread (sequential program), with the parallel reduction on one thread, and with 2, 3, 5 and 8
 threads, with windows always, never, or when threads are idle.
 
