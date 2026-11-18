@@ -1638,6 +1638,23 @@ struct Engine {
     // ------------------------------------------------------------------
     // Dimension 1: following a working column edge by edge
     // ------------------------------------------------------------------
+    // The working column f of a column of dimension 1 is a set of edges. Suppose that its
+    // coboundary is 0 on the triangles of all steps before that of the edge e = {a, b} of rank K,
+    // so that f is a cocycle of the clique complex of the earlier edges, and let p be the smallest
+    // common earlier neighbour of a and b.
+    // 1. The apparent cofacet e + {p} has the coefficient f(e) + f(ap) + f(bp). If it is 1, the
+    //    reduction by this apparent cofacet adds e to f. (In the first step of a sweep the streams
+    //    may have dealt with some triangles already. Their coefficients are 0 then, and e can be
+    //    in f.)
+    // 2. The other triangles of the step are e + {w} for the common earlier neighbours w of a and
+    //    b, in increasing order of w, with the coefficient c(w) = f(e) + f(aw) + f(bw). If w and x
+    //    are joined by an earlier edge, then c(w) = c(x), because the coboundary of f is 0 on the
+    //    earlier triangles {a, w, x} and {b, w, x}. So the first w with c(w) = 1 has no neighbour
+    //    below it among the common earlier neighbours of a and b, and it is not p: the triangle
+    //    e + {w} is critical. It is the pivot of the column unless another column owns it; then
+    //    the reduction column of that column is added to f, which leaves the coefficients before
+    //    e + {w} as they are, and the search goes on behind w.
+    // All edges of f are earlier edges or e, so a step with no edge of f at a or b changes nothing.
     struct Sweep {
         std::vector<uint64_t> F;        // the working column: bit w of row v is set iff {v, w} is in it
         std::vector<int32_t> deg;       // number of edges of the working column at each vertex
@@ -1652,14 +1669,12 @@ struct Engine {
         index_t dbg_done = -1;          // first step: the triangles with index <= dbg_done are dealt with
 #endif
     };
-    Sweep sw;
     long long sweep_after = SWEEP_AFTER;  // streams of a column of dimension 1 before the sweep takes over (-1: never)
 
     // is {u, v} in the working column? (Fu: row u of F)
     static inline bool sweep_has(const uint64_t* Fu, int v) { return ((Fu[v >> 6] >> (v & 63)) & 1) != 0; }
     // add the edge {u, v} to the working column, or remove it
-    inline void sweep_flip(int u, int v) {
-        Sweep& S = sw;
+    inline void sweep_flip(Sweep& S, int u, int v) const {
         WORK(sweep_flips);
         uint64_t& x = S.F[(size_t)u * W + (v >> 6)];
         const uint64_t m = (uint64_t)1 << (v & 63);
@@ -1672,8 +1687,7 @@ struct Engine {
         if (!S.inrows[v]) S.inrows[v] = 1, S.rows.push_back(v);
     }
     // row v of G as the set of the first cnt neighbours in the list of v
-    inline const uint64_t* sweep_row(int v, uint32_t cnt) {
-        Sweep& S = sw;
+    inline const uint64_t* sweep_row(Sweep& S, int v, uint32_t cnt) const {
         uint64_t* row = &S.G[(size_t)v * W];
         uint32_t c = S.gcount[v];
         if (c == cnt) return row;
@@ -1698,8 +1712,7 @@ struct Engine {
         return row;
     }
     // row v of G holds the first cnt neighbours in the list of v, and w is the next one: add it
-    inline void sweep_row_next(int v, int w, uint32_t cnt) {
-        Sweep& S = sw;
+    inline void sweep_row_next(Sweep& S, int v, int w, uint32_t cnt) const {
         if (S.gcount[v] != cnt) return;
         WORK(sweep_graph);
         S.G[(size_t)v * W + (w >> 6)] |= (uint64_t)1 << (w & 63);
@@ -1707,56 +1720,8 @@ struct Engine {
         S.ghi[v] = std::max(S.ghi[v], w >> 6);
         S.gcount[v] = cnt + 1;
     }
-    // the working column as a list: every edge once
-    void sweep_support(std::vector<std::pair<index_t, uint32_t>>& vlist, std::vector<int32_t>& vbuf,
-                       std::vector<rank_t>& vbufr) const {
-        const Sweep& S = sw;
-        vlist.clear();
-        vbuf.clear();
-        vbufr.clear();
-        for (int u : S.rows) {
-            const uint64_t* Fu = &S.F[(size_t)u * W];
-            for (int s = u >> 6; s < W; ++s) {
-                uint64_t bits = Fu[s];
-                if (s == (u >> 6)) bits &= ~(((uint64_t)2 << (u & 63)) - 1);
-                for (; bits; bits &= bits - 1) {
-                    const int v = s * 64 + ctz64(bits);
-                    vlist.push_back({B(u, 1) + B(v, 2), (uint32_t)vbufr.size()});
-                    vbuf.push_back(u);
-                    vbuf.push_back(v);
-                    vbufr.push_back(rk(u, v));
-                }
-            }
-        }
-    }
-
-    enum SweepResult { SWEEP_PIVOT, SWEEP_NONE, SWEEP_RESTART };
-    // Continue the reduction of a column of dimension 1 edge by edge. On entry the working column
-    // f is given by vlist (simplices with odd multiplicity), and its coboundary is 0 on every
-    // triangle whose maximal edge has rank < K0.
-    // SWEEP_PIVOT: the pivot is (pK, pC), and vlist, vbuf and vbufr hold the working column, each
-    // edge once. SWEEP_NONE: the column has no pivot. SWEEP_RESTART: the horizon moved and new
-    // columns appeared (see crit_limit).
-    //
-    // The step of the edge e = {a, b} of rank K, with p the smallest common earlier neighbour of a
-    // and b. The coboundary of f is 0 on the triangles of the earlier steps, so f is a cocycle of
-    // the clique complex of the earlier edges.
-    // 1. The apparent cofacet e + {p} has the coefficient f(e) + f(ap) + f(bp). If it is 1, the
-    //    reduction by this apparent cofacet adds e to f. (In the first step the streams may have
-    //    dealt with some triangles already. Their coefficients are 0 then, and e can be in f.)
-    // 2. The other triangles of the step are e + {w} for the common earlier neighbours w of a and
-    //    b, in increasing order of w, with the coefficient c(w) = f(e) + f(aw) + f(bw). If w and x
-    //    are joined by an earlier edge, then c(w) = c(x), because f is 0 on the coboundaries of the
-    //    earlier triangles {a, w, x} and {b, w, x}. So the first w with c(w) = 1 has no neighbour
-    //    below it among the common earlier neighbours of a and b, and it is not p: the triangle
-    //    e + {w} is critical. It is the pivot of the column unless another column owns it; then the
-    //    reduction column of that column is added to f, which leaves the coefficients before
-    //    e + {w} as they are, and the search goes on behind w.
-    // All edges of f are earlier edges or e, so a step with no edge of f at a or b changes nothing.
-    SweepResult sweep_column(rank_t K0, std::vector<std::pair<index_t, uint32_t>>& vlist, std::vector<int32_t>& vbuf,
-                             std::vector<rank_t>& vbufr, const Hash& pivots, const std::vector<int32_t>& v_verts,
-                             const std::vector<int32_t>& col_vstart, rank_t& pK, index_t& pC) {
-        Sweep& S = sw;
+    // f := the simplices of vlist that occur an odd number of times
+    void sweep_load(Sweep& S, std::vector<std::pair<index_t, uint32_t>>& vlist, const std::vector<int32_t>& vbuf) const {
         WORK(sweeps);
         if (S.G.empty()) {
             S.G.assign((size_t)n * W, 0);
@@ -1779,99 +1744,156 @@ struct Engine {
             while (u < vlist.size() && vlist[u].first == vlist[t].first) ++u;
             if ((u - t) & 1) {
                 const uint32_t at = vlist[t].second;
-                sweep_flip(vbuf[(size_t)at * 2], vbuf[(size_t)at * 2 + 1]);
+                sweep_flip(S, vbuf[(size_t)at * 2], vbuf[(size_t)at * 2 + 1]);
             }
             t = u;
         }
+    }
+    // the working column as a list: every edge once
+    void sweep_support(const Sweep& S, std::vector<std::pair<index_t, uint32_t>>& vlist, std::vector<int32_t>& vbuf,
+                       std::vector<rank_t>& vbufr) const {
+        vlist.clear();
+        vbuf.clear();
+        vbufr.clear();
+        for (int u : S.rows) {
+            const uint64_t* Fu = &S.F[(size_t)u * W];
+            for (int s = u >> 6; s < W; ++s) {
+                uint64_t bits = Fu[s];
+                if (s == (u >> 6)) bits &= ~(((uint64_t)2 << (u & 63)) - 1);
+                for (; bits; bits &= bits - 1) {
+                    const int v = s * 64 + ctz64(bits);
+                    vlist.push_back({B(u, 1) + B(v, 2), (uint32_t)vbufr.size()});
+                    vbuf.push_back(u);
+                    vbuf.push_back(v);
+                    vbufr.push_back(rk(u, v));
+                }
+            }
+        }
+    }
+    // Does f have an edge at a vertex with edges beyond the horizon? If not, every triangle that
+    // contains an edge of f lies below the horizon, and the coboundary of f is 0.
+    bool sweep_open(const Sweep& S) const {
+        for (int u : S.rows)
+            if (S.deg[u] && deg_srt[u] != deg_tot[u]) return true;
+        return false;
+    }
+    // The step of the edge e = {a, b} of rank K, which has a common earlier neighbour, with an edge
+    // of f at a or b: rule 1, and whether c(w) = 1 for some w. The earlier edges at a and at b are
+    // the first ca and cb entries of the neighbour lists. first: the first step of a sweep.
+    inline bool sweep_step(Sweep& S, rank_t K, uint32_t ca, uint32_t cb, bool first) const {
+        const int a = elo[K], b = ehi[K], p = partner[K];
+        const uint64_t *Fa = &S.F[(size_t)a * W], *Fb = &S.F[(size_t)b * W];
+        bool fe = sweep_has(Fa, b);
+        assert(!fe || first);
+        (void)first;
+        if (fe != (sweep_has(Fa, p) != sweep_has(Fb, p))) {
+            WORK(apparent_reductions);
+            sweep_flip(S, a, b);
+            fe = !fe;
+        }
+        // If f has no edge at b, then f(e) = 0 and c(w) = f(aw), and the question is whether a
+        // neighbour of a in f is an earlier neighbour of b.
+        uint64_t any = 0;
+        if (!S.deg[b]) {
+            WORK(sweep_half);
+            const uint64_t* Gb = sweep_row(S, b, cb);
+            for (int t = S.glo[b]; t <= S.ghi[b]; ++t) any |= Fa[t] & Gb[t];
+        } else if (!S.deg[a]) {
+            WORK(sweep_half);
+            const uint64_t* Ga = sweep_row(S, a, ca);
+            for (int t = S.glo[a]; t <= S.ghi[a]; ++t) any |= Fb[t] & Ga[t];
+        } else {
+            const uint64_t *Ga = sweep_row(S, a, ca), *Gb = sweep_row(S, b, cb);
+            const uint64_t inv = fe ? ~(uint64_t)0 : 0;
+            const int wl = std::max(S.glo[a], S.glo[b]), wh = std::min(S.ghi[a], S.ghi[b]);
+            for (int t = wl; t <= wh; ++t) any |= Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ inv);
+        }
+#ifndef NDEBUG
+        {
+            // the same by the definition, with the earlier edges from the ranks
+            bool c = false;
+            for (int w = 0; w < n; ++w)
+                if (w != a && w != b && rk(a, w) < K && rk(b, w) < K && (fe != (sweep_has(Fa, w) != sweep_has(Fb, w))))
+                    c = true;
+            assert(c == (any != 0));
+        }
+#endif
+        return any != 0;
+    }
+    // the first w > after with c(w) = 1 in the step of the edge of rank K, or -1
+    inline int sweep_next(Sweep& S, rank_t K, uint32_t ca, uint32_t cb, int after) const {
+        const int a = elo[K], b = ehi[K];
+        const uint64_t *Fa = &S.F[(size_t)a * W], *Fb = &S.F[(size_t)b * W];
+        const uint64_t *Ga = sweep_row(S, a, ca), *Gb = sweep_row(S, b, cb);
+        const uint64_t inv = sweep_has(Fa, b) ? ~(uint64_t)0 : 0;
+        const int wl = std::max(S.glo[a], S.glo[b]), wh = std::min(S.ghi[a], S.ghi[b]);
+        const int ta = after < 0 ? -1 : after >> 6;
+        for (int t = std::max(wl, ta); t <= wh; ++t) {
+            uint64_t d = Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ inv);
+            if (t == ta) d &= ~(((uint64_t)2 << (after & 63)) - 1);
+            if (d) return t * 64 + ctz64(d);
+        }
+        return -1;
+    }
+    // index of the triangle e + {w} for the edge e of rank K; w is the first vertex with c(w) = 1
+    inline index_t sweep_triangle(const Sweep& S, rank_t K, int w, bool first) const {
+        WORK(sweep_tests);
+        int32_t x0 = elo[K], x1 = ehi[K], x2 = w;
+        if (w < x0) x2 = x1, x1 = x0, x0 = w;
+        else if (w < x1) x2 = x1, x1 = w;
+        const index_t C = B(x0, 1) + B(x1, 2) + B(x2, 3);
+#ifndef NDEBUG
+        const int32_t tri[3] = {x0, x1, x2};
+        assert(brute_key(tri, 3) == K && brute_type(tri, 3) == CRITICAL);
+        assert(!first || C > S.dbg_done);
+#endif
+        (void)S;
+        (void)first;
+        return C;
+    }
+
+    Sweep sw;
+    enum SweepResult { SWEEP_PIVOT, SWEEP_NONE, SWEEP_RESTART };
+    // Continue the reduction of a column of dimension 1 edge by edge. On entry the working column
+    // is given by vlist (simplices with odd multiplicity), and its coboundary is 0 on every
+    // triangle whose maximal edge has rank < K0.
+    // SWEEP_PIVOT: the pivot is (pK, pC), and vlist, vbuf and vbufr hold the working column, each
+    // edge once. SWEEP_NONE: the column has no pivot. SWEEP_RESTART: the horizon moved and new
+    // columns appeared (see crit_limit).
+    SweepResult sweep_column(rank_t K0, std::vector<std::pair<index_t, uint32_t>>& vlist, std::vector<int32_t>& vbuf,
+                             std::vector<rank_t>& vbufr, const Hash& pivots, const std::vector<int32_t>& v_verts,
+                             const std::vector<int32_t>& col_vstart, rank_t& pK, index_t& pC) {
+        Sweep& S = sw;
+        sweep_load(S, vlist, vbuf);
         npool = 0;  // the streams of the column are given up
         for (rank_t K = K0;; ++K) {
             while ((size_t)K == E) {
-                if (bdone == NB) return SWEEP_NONE;
+                if (bdone == NB || !sweep_open(S)) return SWEEP_NONE;
                 extend_horizon();
                 if (crit_edges.size() > crit_limit) return SWEEP_RESTART;
             }
-            const int a = elo[K], b = ehi[K], p = partner[K];
+            const int a = elo[K], b = ehi[K];
             WORK(sweep_steps);
-            if (p < 0 || !(S.deg[a] | S.deg[b])) continue;  // no triangle, or no edge of f at a or b
+            if (partner[K] < 0 || !(S.deg[a] | S.deg[b])) continue;  // no triangle, or no edge of f at a or b
             WORK(sweep_touched);
-            const uint64_t *Fa = &S.F[(size_t)a * W], *Fb = &S.F[(size_t)b * W];
-            // the earlier edges at a and at b are the entries before e in the neighbour lists
             const uint32_t ca = epos[2 * (size_t)K] - nl_off[a], cb = epos[2 * (size_t)K + 1] - nl_off[b];
-            // 1. the apparent cofacet
-            bool fe = sweep_has(Fa, b);
-            assert(!fe || K == K0);
-            if (fe != (sweep_has(Fa, p) != sweep_has(Fb, p))) {
-                WORK(apparent_reductions);
-                sweep_flip(a, b);
-                fe = !fe;
-            }
-            // 2. is c(w) = 1 for some w? If f has no edge at b, then f(e) = 0 and c(w) = f(aw), and
-            // the question is whether a neighbour of a in f is an earlier neighbour of b.
-            uint64_t any = 0;
-            if (!S.deg[b]) {
-                WORK(sweep_half);
-                const uint64_t* Gb = sweep_row(b, cb);
-                for (int t = S.glo[b]; t <= S.ghi[b]; ++t) any |= Fa[t] & Gb[t];
-            } else if (!S.deg[a]) {
-                WORK(sweep_half);
-                const uint64_t* Ga = sweep_row(a, ca);
-                for (int t = S.glo[a]; t <= S.ghi[a]; ++t) any |= Fb[t] & Ga[t];
-            } else {
-                const uint64_t *Ga = sweep_row(a, ca), *Gb = sweep_row(b, cb);
-                const uint64_t inv = fe ? ~(uint64_t)0 : 0;
-                const int wl = std::max(S.glo[a], S.glo[b]), wh = std::min(S.ghi[a], S.ghi[b]);
-                for (int t = wl; t <= wh; ++t) any |= Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ inv);
-            }
-#ifndef NDEBUG
-            {
-                // the same by the definition, with the rows of G from the ranks
-                uint64_t c = 0;
-                for (int w = 0; w < n; ++w)
-                    if (w != a && w != b && rk(a, w) < K && rk(b, w) < K && (fe != (sweep_has(Fa, w) != sweep_has(Fb, w))))
-                        c = 1;
-                assert((c != 0) == (any != 0));
-            }
-#endif
-            if (!any) {
-                // from the next step on, e is an earlier edge
-                sweep_row_next(a, b, ca);
-                sweep_row_next(b, a, cb);
-                continue;
-            }
-            const uint64_t *Ga = sweep_row(a, ca), *Gb = sweep_row(b, cb);
-            const int wl = std::max(S.glo[a], S.glo[b]), wh = std::min(S.ghi[a], S.ghi[b]);
-            for (int t = wl; t <= wh; ++t) {
-                uint64_t d = Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ (fe ? ~(uint64_t)0 : 0));
-                while (d) {
-                    const int w = t * 64 + ctz64(d);
-                    WORK(sweep_tests);
-                    int32_t x0 = a, x1 = b, x2 = w;
-                    if (w < x0) x2 = x1, x1 = x0, x0 = w;
-                    else if (w < x1) x2 = x1, x1 = w;
-                    const index_t C = B(x0, 1) + B(x1, 2) + B(x2, 3);
-#ifndef NDEBUG
-                    {
-                        const int32_t tri[3] = {x0, x1, x2};
-                        assert(brute_key(tri, 3) == K && brute_type(tri, 3) == CRITICAL);
-                        assert(K != K0 || C > S.dbg_done);
-                    }
-#endif
+            if (sweep_step(S, K, ca, cb, K == K0))
+                for (int w = -1; (w = sweep_next(S, K, ca, cb, w)) >= 0;) {
+                    const index_t C = sweep_triangle(S, K, w, K == K0);
                     const int32_t j = pivots.get(C);
                     if (j < 0) {
-                        sweep_support(vlist, vbuf, vbufr);
+                        sweep_support(S, vlist, vbuf, vbufr);
                         pK = K;
                         pC = C;
                         return SWEEP_PIVOT;
                     }
                     WORK(collisions);
                     for (int32_t i = col_vstart[j]; i < col_vstart[j + 1]; ++i)
-                        sweep_flip(v_verts[(size_t)i * 2], v_verts[(size_t)i * 2 + 1]);
-                    fe = sweep_has(Fa, b);
-                    d = Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ (fe ? ~(uint64_t)0 : 0)) & ~(((uint64_t)2 << (w & 63)) - 1);
+                        sweep_flip(S, v_verts[(size_t)i * 2], v_verts[(size_t)i * 2 + 1]);
                 }
-            }
-            sweep_row_next(a, b, ca);
-            sweep_row_next(b, a, cb);
+            // from the next step on, e is an earlier edge
+            sweep_row_next(S, a, b, ca);
+            sweep_row_next(S, b, a, cb);
         }
     }
 #ifndef NDEBUG
