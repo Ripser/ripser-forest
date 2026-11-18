@@ -5,7 +5,8 @@ byte for byte, wherever its sweeps take over, and in particular the output of --
 which keeps the coboundary streams. The inputs are those of check_parallel.py: small random
 inputs with many ties (small-integer and two-valued dissimilarities with zero entries, all
 distances equal, lattices, circles with duplicated points, rounded samples of the sphere, generic
-point clouds) in homology dimensions 1 to 4, with or without a threshold, in the four tie orders
+point clouds, and a circle whose class has no death next to many longer edges, so that a sweep
+reaches a horizon beyond which its column has no edges) in homology dimensions 1 to 4, with or without a threshold, in the four tie orders
 and with three settings of the horizon, and a few larger point clouds. The small inputs run in
 the assertion build, which checks by brute force
 - in every step of a sweep, whether some triangle of the step has coefficient 1 in the coboundary
@@ -33,7 +34,8 @@ def euclidean(P):
 
 
 def instance(i):
-    kind = i % 8
+    kind = i % 9
+    fixed = None
     if kind == 0:                                   # generic point cloud
         n = int(rng.integers(5, 60))
         D = euclidean(rng.normal(size=(n, int(rng.integers(2, 5)))))
@@ -58,15 +60,39 @@ def instance(i):
     elif kind == 6:                                 # zero entries
         n = int(rng.integers(5, 30))
         D = rng.integers(0, 3, (n, n)).astype(float)
-    else:                                           # all distances equal
+    elif kind == 7:                                 # all distances equal
         n = int(rng.integers(4, 12))
         D = np.ones((n, n))
+    else:                                           # a circle without death next to longer edges
+        # k points on the unit circle with the chords of up to J steps, which do not fill it. A
+        # hub is joined by short edges to one of them and to u further points, and these u points
+        # are joined to each other by edges longer than the chords, at least as many as all other
+        # edges. Every long edge has the hub as a common earlier neighbour, so the horizon stops
+        # between the chords and the last long edge: there the class of the circle has no edges
+        # beyond the horizon, but other vertices have.
+        k, J = int(rng.integers(10, 21)), int(rng.integers(2, 4))
+        u = 3
+        while u * (u - 1) // 2 < k * J + u + 1:
+            u += 1
+        u += int(rng.integers(0, 4))
+        t = 2 * np.pi * np.arange(k) / k
+        side, chord, longer = 2 * np.sin(np.pi / k), 2 * np.sin(np.pi * J / k), 2 * np.sin(np.pi * (J + 1) / k)
+        D = np.full((k + 1 + u, k + 1 + u), 10.0)
+        D[:k, :k] = euclidean(np.stack([np.cos(t), np.sin(t)], 1))
+        D[k, 0] = D[0, k] = 0.6 * side
+        D[k, k + 1:] = D[k + 1:, k] = side * rng.uniform(0.3, 0.5, u)
+        D[k + 1:, k + 1:] = chord + (longer - chord) * rng.uniform(0.1, 0.9, (u, u))
+        order = rng.permutation(k + 1 + u)
+        D = D[np.ix_(order, order)]
+        fixed = float(chord + 0.95 * (longer - chord))
     D = np.tril(D, -1)
     D = D + D.T
     n = len(D)
     dim = int(rng.integers(1, 5)) if n <= 30 else int(rng.integers(1, 4)) if n <= 66 else int(rng.integers(1, 3))
     off = D[np.tril_indices(n, -1)]
     threshold = None if rng.random() < 0.3 else float(np.quantile(off, float(rng.choice([0.15, 0.3, 0.5, 0.8, 1.0]))))
+    if fixed is not None:
+        dim, threshold = min(dim, 2), fixed
     return D.astype('f'), dim, threshold
 
 

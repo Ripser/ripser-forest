@@ -6,14 +6,18 @@ writes them in the order of the columns.
 
 Part 1 runs a stress build on small random inputs with many ties (the inputs of
 check_tie_orders.py: small-integer and two-valued dissimilarities with zero entries, all
-distances equal, lattices, circles with duplicated points, rounded samples of the sphere, and
-generic point clouds), in homology dimensions 1 to 4, with or without a threshold, in the four
+distances equal, lattices, circles with duplicated points, rounded samples of the sphere,
+generic point clouds, and a circle whose class has no death next to many longer edges), in
+homology dimensions 1 to 4, with or without a threshold, in the four
 tie orders and with different horizons. The stress build has assertions (every cell type and
-every coboundary stream is compared with a brute-force computation), hands out columns one or two
-at a time and edges three at a time, and uses windows for every column, so that take-overs of
-pivots, windows, and columns set aside at the horizon occur on small inputs. Each input is run with one
-thread (sequential program), with the parallel reduction on one thread, and with 2, 3, 5 and 8
-threads, with windows always, never, or when threads are idle.
+every coboundary stream is compared with a brute-force computation, and so are the steps of the
+sweeps and every reduction column of dimension 1), hands out columns one or two at a time and
+edges three at a time, and uses windows for every column, so that take-overs of pivots, windows,
+and columns set aside at the horizon occur on small inputs. Each input is run with one thread
+(sequential program), with the parallel reduction on one thread, and with 2, 3, 5 and 8 threads,
+with windows always, never, or when threads are idle. The sweeps of dimension 1 take over at
+once (--sweep 0), after 2 or 5 streams, at the default, or never; the setting changes from run
+to run, so that every way of running meets every setting.
 
 Part 2 runs the optimized build on larger point clouds with 1, 2, 4 and 8 threads.
 
@@ -34,7 +38,8 @@ def euclidean(P):
 
 
 def instance(i):
-    kind = i % 8
+    kind = i % 9
+    fixed = None
     if kind == 0:                                   # generic point cloud
         n = int(rng.integers(5, 60))
         D = euclidean(rng.normal(size=(n, int(rng.integers(2, 5)))))
@@ -59,15 +64,39 @@ def instance(i):
     elif kind == 6:                                 # zero entries
         n = int(rng.integers(5, 30))
         D = rng.integers(0, 3, (n, n)).astype(float)
-    else:                                           # all distances equal
+    elif kind == 7:                                 # all distances equal
         n = int(rng.integers(4, 12))
         D = np.ones((n, n))
+    else:                                           # a circle without death next to longer edges
+        # k points on the unit circle with the chords of up to J steps, which do not fill it. A
+        # hub is joined by short edges to one of them and to u further points, and these u points
+        # are joined to each other by edges longer than the chords, at least as many as all other
+        # edges. Every long edge has the hub as a common earlier neighbour, so the horizon stops
+        # between the chords and the last long edge: there the class of the circle has no edges
+        # beyond the horizon, but other vertices have.
+        k, J = int(rng.integers(10, 21)), int(rng.integers(2, 4))
+        u = 3
+        while u * (u - 1) // 2 < k * J + u + 1:
+            u += 1
+        u += int(rng.integers(0, 4))
+        t = 2 * np.pi * np.arange(k) / k
+        side, chord, longer = 2 * np.sin(np.pi / k), 2 * np.sin(np.pi * J / k), 2 * np.sin(np.pi * (J + 1) / k)
+        D = np.full((k + 1 + u, k + 1 + u), 10.0)
+        D[:k, :k] = euclidean(np.stack([np.cos(t), np.sin(t)], 1))
+        D[k, 0] = D[0, k] = 0.6 * side
+        D[k, k + 1:] = D[k + 1:, k] = side * rng.uniform(0.3, 0.5, u)
+        D[k + 1:, k + 1:] = chord + (longer - chord) * rng.uniform(0.1, 0.9, (u, u))
+        order = rng.permutation(k + 1 + u)
+        D = D[np.ix_(order, order)]
+        fixed = float(chord + 0.95 * (longer - chord))
     D = np.tril(D, -1)
     D = D + D.T
     n = len(D)
     dim = int(rng.integers(1, 5)) if n <= 30 else int(rng.integers(1, 4)) if n <= 66 else int(rng.integers(1, 3))
     off = D[np.tril_indices(n, -1)]
     threshold = None if rng.random() < 0.3 else float(np.quantile(off, float(rng.choice([0.15, 0.3, 0.5, 0.8, 1.0]))))
+    if fixed is not None:
+        dim, threshold = min(dim, 2), fixed
     return D.astype('f'), dim, threshold
 
 
@@ -80,11 +109,12 @@ def run(cmd):
     return p.returncode, p.stdout, p.stderr.decode(errors='replace')
 
 
-def compare(i, what, args, runs_of):
+def compare(i, what, args, runs_of, sweeps):
     rc, reference, err = run([forest] + args + [tmp])
     if rc:
         sys.exit(f'ripser-forest failed on {what} {i}: {err[-1500:]}')
-    for binary, options in runs_of:
+    for j, (binary, options) in enumerate(runs_of):
+        options = options + sweeps[(i + j) % len(sweeps)]
         rc, out, err = run([binary] + options + args + [tmp])
         if rc or out != reference:
             keep = os.path.abspath(f'parallel-failure-{what}-{i}.bin')
@@ -111,7 +141,8 @@ for i in range(cases):
         (stress, ['--threads', '2', '--windows', windows[i % 3]] + horizon),
         (stress, ['--threads', '3', '--windows', windows[(i + 1) % 3]] + horizon),
         (stress, ['--threads', '5', '--windows', windows[(i + 2) % 3]] + horizon),
-        (stress, ['--threads', '8'] + horizon)])
+        (stress, ['--threads', '8'] + horizon)],
+        [[], ['--sweep', '0'], ['--sweep', '2'], ['--sweep', '5'], ['--sweep', 'never']])
 
 large = 0
 for i in range(max(1, cases // 20)):
@@ -135,8 +166,10 @@ for i in range(max(1, cases // 20)):
         args += ['--threshold', repr(float(np.quantile(D[np.tril_indices(len(D), -1)], 0.5)))]
     runs += compare(i, 'large', args, [(parallel, ['--threads', '1']), (parallel, ['--parallel-path']),
                                          (parallel, ['--threads', '2']), (parallel, ['--threads', '4']),
-                                         (parallel, ['--threads', '8', '--windows', 'always'])])
+                                         (parallel, ['--threads', '8', '--windows', 'always'])],
+                    [[], ['--sweep', '0'], ['--sweep', '8'], ['--sweep', 'never']])
     large += 1
 
 print(f'PASS {cases} small and {large} larger random inputs, {runs} runs: ripser-forest-parallel writes the output '
-      f'of ripser-forest with 1 to 8 threads, with and without windows, and with the horizon moved in stages.')
+      f'of ripser-forest with 1 to 8 threads, with and without windows and sweeps, and with the horizon moved in '
+      f'stages.')

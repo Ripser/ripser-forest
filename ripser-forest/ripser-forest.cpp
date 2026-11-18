@@ -1970,10 +1970,6 @@ struct Engine {
             if (id >= 0) hpush(id);
             const value_t birth = elen[sr];
             bool first_pivot = true;
-#ifndef NDEBUG
-            rank_t doneK = -1;  // the last key taken from the heap: all keys up to it are dealt with
-            index_t doneC = -1;
-#endif
             for (;;) {
                 // pop the minimal key with odd multiplicity
                 bool found = false;
@@ -1991,7 +1987,7 @@ struct Engine {
                             // heap has rank at least h.hK, so the coboundary of the working column
                             // is 0 on the triangles of the earlier steps.
 #ifndef NDEBUG
-                            sw.dbg_done = h.hK == doneK ? doneC : -1;
+                            sw.dbg_done = h.hK == lastK ? lastC : -1;
 #endif
                             const SweepResult r =
                                 sweep_column(h.hK, vlist, vbuf, vbufr, pivots, v_verts, col_vstart, pK, pC);
@@ -2015,10 +2011,6 @@ struct Engine {
                     }
                     pK = h.hK;
                     pC = h.hC;
-#ifndef NDEBUG
-                    doneK = pK;
-                    doneC = pC;
-#endif
                     if (h.hsrc < 0) {
                         ptype = h.g1t;
                         cns_with(h.v, h.q, h.g1w, ptau);
