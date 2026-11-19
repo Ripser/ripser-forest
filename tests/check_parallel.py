@@ -4,20 +4,21 @@ The two programs must write the same output, byte for byte, whatever the number 
 however the work is scheduled: the pairs do not depend on the schedule, and the parallel program
 writes them in the order of the columns.
 
-Part 1 runs a stress build on small random inputs with many ties (the inputs of
-check_tie_orders.py: small-integer and two-valued dissimilarities with zero entries, all
-distances equal, lattices, circles with duplicated points, rounded samples of the sphere,
-generic point clouds, and a circle whose class has no death next to many longer edges), in
-homology dimensions 1 to 4, with or without a threshold, in the four
-tie orders and with different horizons. The stress build has assertions (every cell type and
-every coboundary stream is compared with a brute-force computation, and so are the steps of the
-sweeps and every reduction column of dimension 1), hands out columns one or two at a time and
-edges three at a time, and uses windows for every column, so that take-overs of pivots, windows,
-and columns set aside at the horizon occur on small inputs. Each input is run with one thread
-(sequential program), with the parallel reduction on one thread, and with 2, 3, 5 and 8 threads,
-with windows always, never, or when threads are idle. The sweeps of dimension 1 take over at
-once (--sweep 0), after 2 or 5 streams, at the default, or never; the setting changes from run
-to run, so that every way of running meets every setting.
+Part 1 runs a stress build on small random inputs with many ties (the inputs of check_sweep.py:
+small-integer and two-valued dissimilarities with zero entries, all distances equal, lattices,
+circles with duplicated points, rounded samples of the sphere, generic point clouds, a circle
+whose class has no death next to many longer edges, and, for long or often colliding columns of
+dimension 2, points near a sphere, random dissimilarities and rounded points near the vertices
+of an octahedron), in homology dimensions 1 to 4, with or without a threshold, in the four tie
+orders and with different horizons. The stress build has assertions (every cell type and every
+coboundary stream is compared with a brute-force computation, and so are the steps of the
+sweeps and every reduction column of dimensions 1 and 2), hands out columns one or two at a
+time and edges three at a time, and uses windows for every column, so that take-overs of
+pivots, windows, and columns set aside at the horizon occur on small inputs. Each input is run
+with one thread (sequential program), with the parallel reduction on one thread, and with 2, 3,
+5 and 8 threads, with windows always, never, or when threads are idle. The sweeps of dimensions
+1 and 2 take over at once (--sweep 0), after 2 or 5 streams, at the default, or never; the
+setting changes from run to run, so that every way of running meets every setting.
 
 Part 2 runs the optimized build on larger point clouds with 1, 2, 4 and 8 threads.
 
@@ -38,8 +39,9 @@ def euclidean(P):
 
 
 def instance(i):
-    kind = i % 9
+    kind = i % 12
     fixed = None
+    dim2 = False
     if kind == 0:                                   # generic point cloud
         n = int(rng.integers(5, 60))
         D = euclidean(rng.normal(size=(n, int(rng.integers(2, 5)))))
@@ -67,6 +69,24 @@ def instance(i):
     elif kind == 7:                                 # all distances equal
         n = int(rng.integers(4, 12))
         D = np.ones((n, n))
+    elif kind == 9:                                 # points near a sphere: a class of dimension 2 that lives long
+        n = int(rng.integers(14, 70))
+        P = rng.normal(size=(n, 3))
+        P = P / np.linalg.norm(P, axis=1, keepdims=True) + float(rng.choice([0, 0.03, 0.1])) * rng.normal(size=(n, 3))
+        D = euclidean(P)
+        if rng.random() < 0.4:
+            D = np.round(D, 1)
+        dim2 = True
+    elif kind == 10:                                # random dissimilarities: many pivots owned by other columns
+        n = int(rng.integers(10, 36))
+        D = rng.random((n, n))
+        dim2 = True
+    elif kind == 11:                                # rounded points near the vertices of an octahedron
+        n = int(rng.integers(8, 48))
+        V = np.array([(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)], float)
+        P = V[rng.integers(0, 6, n)] + np.round(0.25 * rng.normal(size=(n, 3)), 1)
+        D = euclidean(P)
+        dim2 = True
     else:                                           # a circle without death next to longer edges
         # k points on the unit circle with the chords of up to J steps, which do not fill it. A
         # hub is joined by short edges to one of them and to u further points, and these u points
@@ -97,6 +117,10 @@ def instance(i):
     threshold = None if rng.random() < 0.3 else float(np.quantile(off, float(rng.choice([0.15, 0.3, 0.5, 0.8, 1.0]))))
     if fixed is not None:
         dim, threshold = min(dim, 2), fixed
+    if dim2:
+        dim = 2 if n > 30 or rng.random() < 0.7 else 3
+        if rng.random() < 0.5:
+            threshold = None
     return D.astype('f'), dim, threshold
 
 
@@ -146,10 +170,13 @@ for i in range(cases):
 
 large = 0
 for i in range(max(1, cases // 20)):
-    kind = i % 4
-    if kind == 0:                                   # points near a sphere: one long class in dimension 2
-        P = rng.normal(size=(int(rng.integers(100, 180)), 3))
+    kind = i % 6
+    if kind == 0 or kind == 4:                      # points near a sphere: one long class in dimension 2 (4: up to the enclosing radius)
+        P = rng.normal(size=(int(rng.integers(100, 180) if kind == 0 else rng.integers(70, 120)), 3))
         D, dim = euclidean(P / np.linalg.norm(P, axis=1, keepdims=True) + 0.05 * rng.normal(size=P.shape)), 2
+    elif kind == 5:                                 # random dissimilarities in dimension 2
+        n = int(rng.integers(50, 90))
+        D, dim = rng.random((n, n)), 2
     elif kind == 1:                                 # uniform points in the square: dimension 1 with the horizon
         D, dim = euclidean(rng.random((int(rng.integers(300, 600)), 2))), 1
     elif kind == 2:                                 # points near a circle, in dimension 2

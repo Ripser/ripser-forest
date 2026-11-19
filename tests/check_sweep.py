@@ -1,25 +1,37 @@
-"""Randomized check of the reduction of dimension 1 step by step (the sweeps of ripser-forest).
+"""Randomized check of the reduction step by step (the sweeps of ripser-forest, dimensions 1 and 2).
 
 A sweep continues the reduction of the same column, so ripser-forest must write the same output,
 byte for byte, wherever its sweeps take over, and in particular the output of --sweep never,
-which keeps the coboundary streams. The inputs are those of check_parallel.py: small random
-inputs with many ties (small-integer and two-valued dissimilarities with zero entries, all
-distances equal, lattices, circles with duplicated points, rounded samples of the sphere, generic
-point clouds, and a circle whose class has no death next to many longer edges, so that a sweep
-reaches a horizon beyond which its column has no edges) in homology dimensions 1 to 4, with or without a threshold, in the four tie orders
-and with three settings of the horizon, and a few larger point clouds. The small inputs run in
-the assertion build, which checks by brute force
-- in every step of a sweep, whether some triangle of the step has coefficient 1 in the coboundary
-  of the working column,
-- that every triangle that a sweep finds with coefficient 1 is critical,
-- every reduction column of dimension 1, found by a sweep or not: its coboundary must be 0 on
-  every triangle before its pivot and 1 on the pivot.
+which keeps the coboundary streams. The first nine kinds of input are those of check_parallel.py:
+small random inputs with many ties (small-integer and two-valued dissimilarities with zero
+entries, all distances equal, lattices, circles with duplicated points, rounded samples of the
+sphere, generic point clouds, and a circle whose class has no death next to many longer edges,
+so that a sweep reaches a horizon beyond which its column has no edges). Three more kinds have
+classes of dimension 2 that live long or columns of dimension 2 that collide often: points near
+a sphere, random dissimilarities, and points with rounded coordinates near the vertices of an
+octahedron. The inputs are run in homology dimensions 1 to 4, with or without a threshold, in the
+four tie orders and with three settings of the horizon; a few larger inputs follow. The small
+inputs run in the assertion build, which checks by brute force
+- in every step of a sweep of dimension 1, whether some triangle of the step has coefficient 1
+  in the coboundary of the working column,
+- after every step of a sweep of dimension 2 in which the working column has a triangle at a
+  vertex of the edge, that every tetrahedron of the step has coefficient 0 (on inputs with at
+  most 24 points after every step, and for all steps before the first one of the sweep),
+- that every triangle or tetrahedron that a sweep finds with coefficient 1 is critical, and that
+  every reduction by an apparent cofacet in a sweep of dimension 2 adds a lower triangle whose
+  first child is the tetrahedron with coefficient 1,
+- every reduction column of dimensions 1 and 2, found by a sweep or not: its coboundary must be 0
+  on every cofacet before its pivot and 1 on the pivot.
 Each input is run with the sweep taking over at once (--sweep 0), after 2, 5, 16 and 64 streams,
 at the default, and never.
 
 Usage: python3 -I check_sweep.py FOREST FOREST_ASSERT [cases] [seed]
+With SWEEP_COUNT set to a build with -DCOUNT_WORK, the counters of the sweeps at --sweep 0 are
+summed over the inputs and printed: sweeps2, sweep2_rows, sweep2_rule1, sweep2_collisions and
+sweep2_pivots are the sweeps of dimension 2, the rows of coefficients they compute, their
+reductions by an apparent cofacet, their additions of reduction columns and their pivots.
 """
-import os, subprocess, sys, tempfile
+import json, os, re, subprocess, sys, tempfile
 import numpy as np
 
 forest, forest_assert = sys.argv[1:3]
@@ -34,8 +46,9 @@ def euclidean(P):
 
 
 def instance(i):
-    kind = i % 9
+    kind = i % 12
     fixed = None
+    dim2 = False
     if kind == 0:                                   # generic point cloud
         n = int(rng.integers(5, 60))
         D = euclidean(rng.normal(size=(n, int(rng.integers(2, 5)))))
@@ -63,6 +76,24 @@ def instance(i):
     elif kind == 7:                                 # all distances equal
         n = int(rng.integers(4, 12))
         D = np.ones((n, n))
+    elif kind == 9:                                 # points near a sphere: a class of dimension 2 that lives long
+        n = int(rng.integers(14, 70))
+        P = rng.normal(size=(n, 3))
+        P = P / np.linalg.norm(P, axis=1, keepdims=True) + float(rng.choice([0, 0.03, 0.1])) * rng.normal(size=(n, 3))
+        D = euclidean(P)
+        if rng.random() < 0.4:
+            D = np.round(D, 1)
+        dim2 = True
+    elif kind == 10:                                # random dissimilarities: many pivots owned by other columns
+        n = int(rng.integers(10, 36))
+        D = rng.random((n, n))
+        dim2 = True
+    elif kind == 11:                                # rounded points near the vertices of an octahedron
+        n = int(rng.integers(8, 48))
+        V = np.array([(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)], float)
+        P = V[rng.integers(0, 6, n)] + np.round(0.25 * rng.normal(size=(n, 3)), 1)
+        D = euclidean(P)
+        dim2 = True
     else:                                           # a circle without death next to longer edges
         # k points on the unit circle with the chords of up to J steps, which do not fill it. A
         # hub is joined by short edges to one of them and to u further points, and these u points
@@ -93,6 +124,10 @@ def instance(i):
     threshold = None if rng.random() < 0.3 else float(np.quantile(off, float(rng.choice([0.15, 0.3, 0.5, 0.8, 1.0]))))
     if fixed is not None:
         dim, threshold = min(dim, 2), fixed
+    if dim2:
+        dim = 2 if n > 30 or rng.random() < 0.7 else 3
+        if rng.random() < 0.5:
+            threshold = None
     return D.astype('f'), dim, threshold
 
 
@@ -105,10 +140,21 @@ def run(cmd):
     return p.returncode, p.stdout, p.stderr.decode(errors='replace')
 
 
+counting = os.environ.get('SWEEP_COUNT')       # a build with -DCOUNT_WORK: sum its counters at --sweep 0
+totals, with_rows = {}, 0
+
+
 def compare(i, what, args, binary, settings):
+    global with_rows
     rc, reference, err = run([forest, '--sweep', 'never'] + args + [tmp])
     if rc:
         sys.exit(f'ripser-forest --sweep never failed on {what} {i}: {err[-1500:]}')
+    if counting:
+        work = json.loads(re.search(r'^WORK (\{.*\})$', run([counting, '--sweep', '0'] + args + [tmp])[2], re.M)[1])
+        for k, v in work.items():
+            if k.startswith('sweep'):
+                totals[k] = totals.get(k, 0) + v
+        with_rows += work['sweeps2'] > 0
     for after in settings:
         option = ['--sweep', after] if after else []          # '': the default
         rc, out, err = run([binary] + option + args + [tmp])
@@ -132,10 +178,13 @@ for i in range(cases):
 
 large = 0
 for i in range(max(1, cases // 20)):
-    kind = i % 4
-    if kind == 0:                                   # points near a sphere
-        P = rng.normal(size=(int(rng.integers(100, 180)), 3))
+    kind = i % 6
+    if kind == 0 or kind == 4:                      # points near a sphere (4: up to the enclosing radius)
+        P = rng.normal(size=(int(rng.integers(100, 180) if kind == 0 else rng.integers(70, 120)), 3))
         D, dim = euclidean(P / np.linalg.norm(P, axis=1, keepdims=True) + 0.05 * rng.normal(size=P.shape)), 2
+    elif kind == 5:                                 # random dissimilarities in dimension 2
+        n = int(rng.integers(50, 90))
+        D, dim = rng.random((n, n)), 2
     elif kind == 1:                                 # uniform points in the square
         D, dim = euclidean(rng.random((int(rng.integers(300, 600)), 2))), 1
     elif kind == 2:                                 # points near a circle: one class that lives long
@@ -155,3 +204,5 @@ for i in range(max(1, cases // 20)):
 
 print(f'PASS {cases} small and {large} larger random inputs, {runs} runs: ripser-forest writes the output of '
       f'--sweep never wherever its sweeps take over.')
+if counting:
+    print(f'counters at --sweep 0, summed over the inputs: {totals}; inputs with sweeps of dimension 2: {with_rows}')
