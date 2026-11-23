@@ -63,13 +63,14 @@
  - The first child, with the smallest w, is the apparent cofacet of e + {x}.
    If its coefficient is 1, the reduction by this apparent cofacet adds
    e + {x} to f.
- - If w and w' are children of the same x and joined by an earlier edge, then
-   c(w, x) = c(w', x), because the coboundary of f is 0 on the earlier
-   tetrahedra {a, w, w', x} and {b, w, w', x} and on e + {w, w'}, which comes
-   before. Hence the first w with c(w, x) = 1 has no neighbour below it among
-   the children of x, and it is not the first child: e + {w, x} is critical.
-   It is the pivot unless another column owns it; then the reduction column
-   of that column is added to f, and the search goes on behind w.
+ - If e + {w, x} and e + {w', x} are children of e + {x} and w and w' are
+   joined by an earlier edge, then c(w, x) = c(w', x), because the coboundary
+   of f is 0 on the earlier tetrahedra {a, w, w', x} and {b, w, w', x} and on
+   e + {w, w'}, which comes before both. Hence the first w with c(w, x) = 1
+   has no neighbour below it that gives a child of e + {x} as well, and
+   e + {w, x} is not the first child: it is critical. It is the pivot unless
+   another column owns it; then the reduction column of that column is added
+   to f, and the search goes on behind w.
  f is kept as one bitset row for every edge with a triangle of f (bit w of the
  row of {u, v} is f(uvw)), and the coefficients of the children of e + {x}
  are one pass over the rows of {a, x}, {b, x} and e and the rows of a, b and x
@@ -2018,7 +2019,7 @@ struct Engine {
         std::vector<rank_t> used;    // the edge of each row
         std::vector<uint64_t> M;     // bit v of row u is set iff f has a triangle at the edge {u, v}
         std::vector<int32_t> mdeg;   // per vertex: the number of edges at it with a triangle of f
-        std::vector<uint64_t> L, P;  // per step: the lens, and the vertices x to look at
+        std::vector<uint64_t> L, P;  // per step: the lune, and the vertices x to look at
         std::vector<uint64_t> zero;  // an empty row
 #ifndef NDEBUG
         index_t dbg_done = -1;       // first step: the tetrahedra with index <= dbg_done are dealt with
@@ -2158,7 +2159,7 @@ struct Engine {
     }
     // The same while f has no triangle at e: then c(w, x) = f(awx) + f(bwx), and a triangle
     // {a, w, x} or {b, w, x} of f lies in an earlier step, so that w and x are joined by an earlier
-    // edge. Hence the w in the lens below x with c(w, x) = 1 are the bits of the rows of {a, x}
+    // edge. Hence the w in the lune below x with c(w, x) = 1 are the bits of the rows of {a, x}
     // and {b, x} that differ, and the row of x in G is not needed. Returns the first of them, or -1.
     inline int sweep2_scan_two(const Sweep2& S, int x, rank_t eax, rank_t ebx, int wl, int wh) const {
         const uint64_t *Tax = sweep2_row(S, eax), *Tbx = sweep2_row(S, ebx);
@@ -2194,7 +2195,7 @@ struct Engine {
         return bits != 0;
     }
     // the common earlier neighbours of the two vertices of the edge of rank K
-    std::vector<int> dbg2_lens(rank_t K) const {
+    std::vector<int> dbg2_lune(rank_t K) const {
         std::vector<int> A;
         for (int x = 0; x < n; ++x)
             if (x != elo[K] && x != ehi[K] && rk(elo[K], x) < K && rk(ehi[K], x) < K) A.push_back(x);
@@ -2204,7 +2205,7 @@ struct Engine {
     // (by the definition, with the earlier edges from the ranks)
     void dbg2_step_done(const Sweep2& S, rank_t K) const {
         const int a = elo[K], b = ehi[K];
-        const std::vector<int> A = dbg2_lens(K);
+        const std::vector<int> A = dbg2_lune(K);
         for (size_t i = 0; i < A.size(); ++i)
             for (size_t j = 0; j < i; ++j)
                 if (rk(A[j], A[i]) < K)
@@ -2232,7 +2233,7 @@ struct Engine {
         };
         bool fe = at_e();
         // the vertices x to look at, in the words from t0 on: those with a triangle of f at {a, x} or
-        // {b, x}, and all of the lens if f has a triangle at e
+        // {b, x}, and all of the lune if f has a triangle at e
         auto parents = [&](int t0) {
             const uint64_t *Ma = &S.M[(size_t)a * W], *Mb = &S.M[(size_t)b * W];
             if (fe)

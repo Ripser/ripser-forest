@@ -5,18 +5,18 @@ Usage: python3 -I steps-check.py [SEED] [CASES] [DMAX]      (defaults 1, 200, 3)
 The inputs have 5 to 9 points: points in the plane or in space, small integers with many equal
 lengths, lattice points in a random order, and random dissimilarities. Order: edges by (length,
 larger vertex, smaller vertex); a simplex by (rank of its maximal edge, dimension, colexicographic
-order). For an edge e = {a, b} the lens consists of the common neighbours of a and b through
-earlier edges, the lens graph has the earlier edges between them, and the simplices of the step of
-e are e + W for the cliques W of the lens graph. For a clique V let F(V) be the common neighbours
-of the vertices of V in the lens graph that lie below all of them (the whole lens if V is empty).
+order). For an edge e = {a, b} the lune consists of the common neighbours of a and b through
+earlier edges, the lune graph has the earlier edges between them, and the simplices of the step of
+e are e + W for the cliques W of the lune graph. For a clique V let F(V) be the common neighbours
+of the vertices of V in the lune graph that lie below all of them (the whole lune if V is empty).
 e + V is lower if F(V) is not empty; its children are e + V + {w} for w in F(V), and the first
 child, with w = min F(V), is upper. The other simplices e + V with F(V) empty are critical.
 
 Checked for every dimension d = 1, ..., DMAX, with every critical d-simplex as a column, in
 decreasing order, and f the working column (a set of d-simplices):
  (a) at the beginning of every step after the first step of the column,
-     phi(W) = f(a + W) + f(b + W) is a cocycle of the clique complex of the lens graph;
- (b) the two rules, applied in the step of e to the cliques V of d - 1 lens vertices in
+     phi(W) = f(a + W) + f(b + W) is a cocycle of the clique complex of the lune graph;
+ (b) the two rules, applied in the step of e to the cliques V of d - 1 lune vertices in
      colexicographic order,
        1. if the first child of e + V has coefficient 1 in the coboundary of f, add e + V to f,
        2. the first w in F(V) whose child e + V + {w} has coefficient 1 after that gives the
@@ -27,7 +27,7 @@ decreasing order, and f the working column (a set of d-simplices):
 Checked for every step and every d = 0, ..., DMAX:
  (c) the number of d-simplices of earlier steps with their pivot in the step, plus the number of
      (d+1)-simplices of the step that are paired with a simplex of a later step or unpaired,
-     equals the dimension of the reduced cohomology of the clique complex of the lens graph in
+     equals the dimension of the reduced cohomology of the clique complex of the lune graph in
      degree d - 1.
 
 The output counts the reduced cohomology classes of (c), the applications of rule 1, the
@@ -59,13 +59,13 @@ def run(D, n, dmax, tot):
     def key(s):
         return (step(s), len(s), tuple(reversed(s)))
     simp = {k: list(itertools.combinations(range(n), k + 1)) for k in range(dmax + 3)}
-    lens = lambda K: [w for w in range(n) if w not in E[K] and rk(E[K][0], w) < K and rk(E[K][1], w) < K]
+    lune = lambda K: [w for w in range(n) if w not in E[K] and rk(E[K][0], w) < K and rk(E[K][1], w) < K]
     adj = lambda K, u, v: rk(u, v) < K
     def F(K, V, A):
         return [x for x in A if x not in V and all(adj(K, x, v) for v in V) and (not V or x < V[0])]
     def kind(s):
         K = step(s)
-        A = lens(K)
+        A = lune(K)
         W = sorted(v for v in s if v not in E[K])
         if F(K, W, A):
             return 'lower'
@@ -86,9 +86,9 @@ def run(D, n, dmax, tot):
                     break
                 col ^= red[owner[p]]
     deaths = set(pivot.values())
-    # ---- (c) per step: deaths in dimension d and births in dimension d + 1 against the lens
+    # ---- (c) per step: deaths in dimension d and births in dimension d + 1 against the lune
     for K in range(len(E)):
-        A = lens(K)
+        A = lune(K)
         cl = {k: [W for W in itertools.combinations(A, k + 1)
                   if all(adj(K, u, v) for u, v in itertools.combinations(W, 2))] for k in range(-1, dmax + 1)}
         bd = {}
@@ -101,8 +101,8 @@ def run(D, n, dmax, tot):
             dying = sum(1 for s in simp[d] if step(s) < K and s in pivot and step(pivot[s]) == K)
             born = sum(1 for t in simp[d + 1] if step(t) == K and t not in deaths
                        and (t not in pivot or step(pivot[t]) > K))
-            assert betti == dying + born, ('lens', K, d, betti, dying, born)
-            tot['lens_classes'] += betti
+            assert betti == dying + born, ('lune', K, d, betti, dying, born)
+            tot['lune_classes'] += betti
     # ---- (a), (b): step by step
     for d in range(1, dmax + 1):
         crit = [s for s in sorted(simp[d], key=key, reverse=True) if kind(s) == 'critical']
@@ -114,7 +114,7 @@ def run(D, n, dmax, tot):
             found = None
             for K in range(step(s0), len(E)):
                 a, b = E[K]
-                A = lens(K)
+                A = lune(K)
                 if K > step(s0):
                     phi = lambda W: ff((a,) + W) ^ ff((b,) + W)
                     for X in itertools.combinations(A, d + 1):
@@ -157,7 +157,7 @@ seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 cases = int(sys.argv[2]) if len(sys.argv) > 2 else 200
 dmax = int(sys.argv[3]) if len(sys.argv) > 3 else 3
 random.seed(seed)
-tot = dict(cases=0, lens_classes=0, rule1=0, collisions=0, owner_in_step=0)
+tot = dict(cases=0, lune_classes=0, rule1=0, collisions=0, owner_in_step=0)
 for d in range(1, dmax + 1):
     tot[f'columns{d}'] = tot[f'pivots{d}'] = 0
 for case in range(cases):
