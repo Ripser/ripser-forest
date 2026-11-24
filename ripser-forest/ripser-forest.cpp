@@ -1060,7 +1060,24 @@ struct Engine {
     // found in the rank-sorted neighbour list of exactly one vertex v_i.
     // Each list is walked independently and only as far as needed: a list
     // that has not found its next cofacet carries a lower bound (rank, -1).
+#ifdef MATERIALIZE_COBOUNDARIES
+    struct BufferedCofacet {
+        rank_t rank;
+        index_t index;
+        int32_t vertex;
+        uint8_t type;
+    };
+#endif
+#ifdef KEEP_INTERNAL_ROWS
+    static constexpr bool keep_internal_rows = true;
+#else
+    static constexpr bool keep_internal_rows = false;
+#endif
     struct Stream {
+#ifdef MATERIALIZE_COBOUNDARIES
+        std::vector<BufferedCofacet> buffered;
+        size_t cursor = 0;
+#endif
         int32_t v[MAXV];
         int q;
         rank_t R;
@@ -1112,7 +1129,7 @@ struct Engine {
             const rank_t K = brute_key(tau, q + 1);
             if (K == RINF || !key_less(sK, sC, K, c)) continue;
             const CellType t = brute_type(tau, q + 1);
-            if (t != LOWER) L.push_back({K, c, (uint8_t)t});
+            if (keep_internal_rows || t != LOWER) L.push_back({K, c, (uint8_t)t});
         }
         std::sort(L.begin(), L.end(), [](const Expect& a, const Expect& b) { return key_less(a.K, a.C, b.K, b.C); });
     }
@@ -1262,6 +1279,37 @@ struct Engine {
     }
 
     void scan_group1(Stream& s) {
+#ifdef COMPARE_ROWS
+        // Both row-filter builds visit and classify exactly the same candidates.
+        // Disabling suppression changes only whether a classified row is emitted.
+        const rank_t R = s.R;
+        const int a = elo[R], b = ehi[R];
+        int32_t tau[MAXV], residual[MAXV];
+        for (int w = s.g1; w < n; ++w) {
+            bool in_step = true;
+            for (int i = 0; i < s.q && in_step; ++i)
+                in_step = w != s.v[i] && row(s.v[i])[w] < R;
+            if (!in_step) continue;
+            const index_t index = cns_with(s.v, s.q, w, tau);
+            if (!key_less(s.sK, s.sC, R, index)) continue;
+            int nr = 0;
+            for (int i = 0; i <= s.q; ++i)
+                if (tau[i] != a && tau[i] != b) residual[nr++] = tau[i];
+            const CellType type = classify(residual, nr, R, a, b, partner[R]);
+            if (type == LOWER && !keep_internal_rows) {
+                WORK(lower_skipped);
+                continue;
+            }
+            s.g1 = w + 1;
+            s.g1K = R;
+            s.g1C = index;
+            s.g1w = w;
+            s.g1t = type;
+            return;
+        }
+        s.g1 = -1;
+        s.g1K = RINF;
+#else
         if (s.q == 2) {
             scan_group1_edge(s);
             return;
@@ -1381,6 +1429,7 @@ struct Engine {
         }
         s.g1 = -1;
         s.g1K = RINF;
+#endif
     }
 
     // walk list i up to rank bound (at least st[i] entries, which doubles up
@@ -1414,6 +1463,7 @@ struct Engine {
     bool walk_list(Stream& s, int i, rank_t bound, const uint32_t end) {
         uint32_t pos = s.pos[i];
         const int v = s.v[i];
+#ifndef COMPARE_ROWS
         if (s.q == 2) {
             const int o = s.v[1 - i];
             const rank_t* ro = row(o);
@@ -1470,7 +1520,9 @@ struct Engine {
                 s.ct[i] = t;
                 return true;
             }
-        } else {
+        } else
+#endif
+        {
             int32_t tau[MAXV], res[MAXV];
             const rank_t* rows[MAXV];
             for (int j = 0, k = 0; j < s.q; ++j) {
@@ -1493,7 +1545,7 @@ struct Engine {
                     if (j != i) top = rows[j][w] < K;
                 if (!top) continue;
                 const CellType t = classify(res, s.q - 1, K, v, w, (int)((x >> 16) & 0xffff) - 1);
-                if (t == LOWER) {
+                if (t == LOWER && !keep_internal_rows) {
                     WORK(lower_skipped);
                     continue;
                 }
@@ -1566,6 +1618,46 @@ struct Engine {
         refresh(s);
     }
 
+#ifdef MATERIALIZE_COBOUNDARIES
+    static void load_buffered_head(Stream& s) {
+        if (s.cursor == s.buffered.size()) {
+            s.hK = RINF;
+            return;
+        }
+        const BufferedCofacet& head = s.buffered[s.cursor];
+        s.hK = head.rank;
+        s.hC = head.index;
+        s.hsrc = -1;
+        s.g1w = head.vertex;
+        s.g1t = head.type;
+    }
+
+    void materialize(Stream& s) {
+        s.buffered.clear();
+        while (s.hK != RINF) {
+            if (s.hC < 0) {
+                refine(s, RINF - 1);
+                continue;
+            }
+            int32_t w = s.hsrc < 0 ? s.g1w : s.cw[s.hsrc];
+            uint8_t type = s.hsrc < 0 ? s.g1t : s.ct[s.hsrc];
+            s.buffered.push_back({s.hK, s.hC, w, type});
+            consume(s);
+        }
+        s.cursor = 0;
+        load_buffered_head(s);
+    }
+#endif
+
+    void advance_head(Stream& s) {
+#ifdef MATERIALIZE_COBOUNDARIES
+        ++s.cursor;
+        load_buffered_head(s);
+#else
+        consume(s);
+#endif
+    }
+
     // new stream for the coboundary of rho, restricted to keys > (sK, sC);
     // g1start: first vertex to consider in the step of rho; steps: number of
     // entries of the first walk of each list
@@ -1596,6 +1688,9 @@ struct Engine {
             s.st[i] = (uint16_t)steps;
         }
         refresh(s);
+#ifdef MATERIALIZE_COBOUNDARIES
+        materialize(s);
+#endif
 #ifndef NDEBUG
         dbg_init((int)npool - 1, v, q, sK, sC);
         dbg_head((int)npool - 1);
@@ -2590,7 +2685,7 @@ struct Engine {
 #endif
                     int parity = 1;
                     WORK(heads);
-                    consume(h);
+                    advance_head(h);
 #ifndef NDEBUG
                     dbg_head(s0);
 #endif
@@ -2602,13 +2697,19 @@ struct Engine {
 #ifndef NDEBUG
                         dbg_consume(s1, ptype);
 #endif
-                        consume(pool[s1]);
+                        advance_head(pool[s1]);
 #ifndef NDEBUG
                         dbg_head(s1);
 #endif
                         if (pool[s1].hK != RINF) hpush(s1);
                     }
                     if (parity) {
+#ifdef KEEP_INTERNAL_ROWS
+                        if (ptype == LOWER) {
+                            fprintf(stderr, "internal row became a pivot\n");
+                            std::abort();
+                        }
+#endif
                         found = true;
                         break;
                     }
@@ -2812,6 +2913,11 @@ int main(int argc, char** argv) {
     auto T0 = std::chrono::steady_clock::now();
 #endif
     Engine en;
+#ifdef MATERIALIZE_COBOUNDARIES
+    // The ablation exhausts each stream, so rank all edges up front.
+    horizon = 0;
+    sweep = -1;
+#endif
     en.sweep_after = sweep;
     {
         // the lower triangle of the distance matrix as float32, read in place
