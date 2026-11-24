@@ -104,6 +104,26 @@
 #include <sys/mman.h>
 #include <emmintrin.h>
 
+// Switches for the optimizations that do not come from the structure of the filtration (all off by
+// default, that is, all optimizations on):
+//   NO_HUGE_PAGES  large arrays without 2 MiB alignment and transparent huge pages
+//   BINARY_HEAP    a binary heap of stream heads instead of the radix heap
+//   STD_SORT       std::stable_sort of the edges instead of the radix sort
+//   NO_SIMD        scalar scans of rank rows instead of SSE2
+//   PLAIN          all of the above, and no witness walks (WITNESS_CAP 0) and walks of single
+//                  entries (MIN_STEPS 1, FIRST_STEPS 1)
+// With PLAIN and --sweep never --horizon 0, the program reduces with the generation forest and the
+// lazy coboundary streams only.
+#ifdef PLAIN
+#define NO_HUGE_PAGES
+#define BINARY_HEAP
+#define STD_SORT
+#define NO_SIMD
+#define WITNESS_CAP 0
+#define MIN_STEPS 1
+#define FIRST_STEPS 1
+#endif
+
 // Allocator for large arrays: 2 MiB alignment and transparent huge pages
 // (madvise), which cuts first-touch page faults and TLB misses on random rank
 // lookups. Without THP support this is an ordinary aligned allocation.
@@ -114,12 +134,15 @@ template <class T> struct HugeAlloc {
     T* allocate(size_t k) {
         const size_t bytes = k * sizeof(T);
         void* ptr = nullptr;
+#ifndef NO_HUGE_PAGES
         if (bytes >= (1u << 21)) {
             if (posix_memalign(&ptr, 1u << 21, bytes)) throw std::bad_alloc();
 #ifdef MADV_HUGEPAGE
             madvise(ptr, bytes, MADV_HUGEPAGE);
 #endif
-        } else if (!(ptr = malloc(bytes ? bytes : 1)))
+        } else
+#endif
+        if (!(ptr = malloc(bytes ? bytes : 1)))
             throw std::bad_alloc();
         return static_cast<T*>(ptr);
     }
@@ -481,7 +504,16 @@ struct Engine {
                         }
                 }
             assert(k == cnt);
+#ifdef STD_SORT
+            if (tie_order == 2)
+                std::stable_sort(a, a + cnt, [](uint64_t x, uint64_t y) {
+                    return tie_hash((uint32_t)x) < tie_hash((uint32_t)y);
+                });
+            std::stable_sort(a, a + cnt, [](uint64_t x, uint64_t y) { return (x >> 32) < (y >> 32); });
+            if (false) {
+#else
             if (tie_order == 2) {
+#endif
                 // stable LSD radix sort on the hash of the edge, before the sort on the length
                 const uint32_t R = 1u << RADIX_BITS, M = R - 1;
                 std::vector<uint32_t> c(R + 1);
@@ -495,7 +527,9 @@ struct Engine {
             }
             // stable LSD radix sort on the length offset (ties keep the order of generation)
             uint32_t span = 0;
+#ifndef STD_SORT
             for (size_t q = 0; q < cnt; ++q) span = std::max(span, (uint32_t)(a[q] >> 32));
+#endif
             for (int sh = 32; sh < 64 && (span >> (sh - 32)); sh += RADIX_BITS) {
                 const uint32_t R = 1u << RADIX_BITS, M = R - 1;
                 std::vector<uint32_t> c(R + 1, 0);
@@ -843,6 +877,7 @@ struct Engine {
     static inline bool any3(const rank_t* r0, const rank_t* r1, const rank_t* r2, int lo, int hi,
                             rank_t K) {
         int x = lo;
+#ifndef NO_SIMD
         const __m128i vK = _mm_set1_epi32(K);
         for (; x + 8 <= hi; x += 8) {
             const __m128i a0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x)), vK);
@@ -855,6 +890,7 @@ struct Engine {
                                            _mm_and_si128(_mm_and_si128(a1, b1), c1));
             if (_mm_movemask_epi8(m)) return true;
         }
+#endif
         for (; x < hi; ++x)
             if (r0[x] < K && r1[x] < K && r2[x] < K) return true;
         return false;
@@ -863,6 +899,7 @@ struct Engine {
     // any x in [lo, hi) with r[k][x] < K for all k < m (SSE2)
     static inline bool any_rows(const rank_t* const* r, int m, int lo, int hi, rank_t K) {
         int x = lo;
+#ifndef NO_SIMD
         const __m128i vK = _mm_set1_epi32(K);
         for (; x + 4 <= hi; x += 4) {
             __m128i acc = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r[0] + x)), vK);
@@ -870,6 +907,7 @@ struct Engine {
                 acc = _mm_and_si128(acc, _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r[k] + x)), vK));
             if (_mm_movemask_epi8(acc)) return true;
         }
+#endif
         for (; x < hi; ++x) {
             bool all = true;
             for (int k = 0; k < m && all; ++k) all = r[k][x] < K;
@@ -880,6 +918,11 @@ struct Engine {
 
     // bit k set iff r0[x+k], r1[x+k], r2[x+k] < K, for k < 8 (SSE2)
     static inline int mask8_all3(const rank_t* r0, const rank_t* r1, const rank_t* r2, int x, rank_t K) {
+#ifdef NO_SIMD
+        int m = 0;
+        for (int k = 0; k < 8; ++k) m |= (r0[x + k] < K && r1[x + k] < K && r2[x + k] < K) << k;
+        return m;
+#endif
         const __m128i vK = _mm_set1_epi32(K);
         const __m128i a0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x)), vK);
         const __m128i a1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x + 4)), vK);
@@ -895,6 +938,12 @@ struct Engine {
     // bit k set iff r0, r1, r2 < K and r3 >= K at x+k, for k < 8 (SSE2)
     static inline int mask8_att4(const rank_t* r0, const rank_t* r1, const rank_t* r2, const rank_t* r3,
                                  int x, rank_t K) {
+#ifdef NO_SIMD
+        int mask = 0;
+        for (int k = 0; k < 8; ++k)
+            mask |= (r0[x + k] < K && r1[x + k] < K && r2[x + k] < K && r3[x + k] >= K) << k;
+        return mask;
+#endif
         const __m128i vK = _mm_set1_epi32(K);
         __m128i m[2];
         for (int h = 0; h < 2; ++h) {
@@ -911,6 +960,11 @@ struct Engine {
     // bit k set iff r0[x+k] < K, r1[x+k] < K and r2[x+k] >= K, for k < 8 (SSE2)
     static inline int mask8_attention(const rank_t* r0, const rank_t* r1, const rank_t* r2, int x,
                                       rank_t K) {
+#ifdef NO_SIMD
+        int m = 0;
+        for (int k = 0; k < 8; ++k) m |= (r0[x + k] < K && r1[x + k] < K && r2[x + k] >= K) << k;
+        return m;
+#endif
         const __m128i vK = _mm_set1_epi32(K);
         const __m128i a0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x)), vK);
         const __m128i a1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x + 4)), vK);
@@ -1630,6 +1684,26 @@ struct Engine {
             return id;
         }
     };
+
+#ifdef BINARY_HEAP
+    struct BinaryHeap {
+        std::vector<HeapEntry> h;
+        void clear() { h.clear(); }
+        bool empty() const { return h.empty(); }
+        size_t size() const { return h.size(); }
+        void push(const HeapEntry& e) {
+            h.push_back(e);
+            std::push_heap(h.begin(), h.end(), HeapCmp());
+        }
+        const HeapEntry& top() const { return h.front(); }
+        int pop() {
+            std::pop_heap(h.begin(), h.end(), HeapCmp());
+            const int id = h.back().id;
+            h.pop_back();
+            return id;
+        }
+    };
+#endif
 
     // ------------------------------------------------------------------
     // Reduction of one dimension
@@ -2423,7 +2497,11 @@ struct Engine {
         std::vector<rank_t> v_rank;
         std::vector<int32_t> col_vstart(1, 0);  // stored column c: simplices [col_vstart[c], col_vstart[c+1])
         pivots.init(ncols);
+#ifdef BINARY_HEAP
+        BinaryHeap heap;
+#else
         RadixHeap heap;
+#endif
         auto hpush = [&](int id) { heap.push({pool[id].hK, id, pool[id].hC}); };
         auto hpop = [&]() { return heap.pop(); };
         std::vector<std::pair<index_t, uint32_t>> vlist;  // (cns, position in vbuf)
