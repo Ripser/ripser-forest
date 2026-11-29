@@ -1,0 +1,2126 @@
+/*
+ ripser-forest-sparse: ripser-forest for sparse inputs. The algorithm is that of
+ ../ripser-forest (Ripser's cohomology algorithm restricted to the critical cells of the
+ generation forest of the edge-lexicographic order, F2 coefficients); the data structures are
+ different. Nothing here has a row or a matrix indexed by pairs of vertices: memory and time
+ are governed by the number of edges up to the threshold and by the degrees of the vertices.
+
+ Order. As in ripser-forest: edges are ranked by (length, CNS index), with --ties decreasing,
+ random or lexicographic for other orders of equal lengths, and a simplex is keyed by (rank of
+ its maximal edge, dimension, CNS index). The lune of an edge e = {a, b} consists of the common
+ neighbours of a and b through earlier edges, and the step of e of the simplices e + S with S a
+ clique of the lune through earlier edges. In the generation forest of a step, a simplex gets
+ the children obtained by adding a lune vertex below its smallest vertex outside e; the first
+ child is its apparent cofacet. Every simplex of positive dimension is lower (it has children,
+ and is paired with the first), upper (a first child) or critical (any other leaf).
+
+ Graph. Every vertex has the list of its neighbours in increasing order, each with the rank of
+ the edge. The rank of a pair of vertices is found by binary search, and common neighbours by
+ merging lists.
+
+ Forward pass. For every edge, in order of rank, the lune is the merge of the two lists. Its
+ smallest vertex p is the partner of the edge: e + {p} is the apparent cofacet of e. The triangle
+ e + {x} is lower if x has an earlier neighbour below it in the lune; most x are joined to p, and
+ for the others the list of x is merged with the lune. The critical triangles are kept for
+ every step, with the ranks of their edges. For runs above dimension 2 the forest is walked
+ further with bit sets over the lune.
+
+ Dimension 1. The coboundary of an edge without its lower triangles is known from the forward
+ pass: e is a facet of the upper triangle of every step in which it joins the partner to an end
+ of the edge of the step, and of the critical triangles that contain it. These lists are stored
+ (two entries per edge with a partner and three per critical triangle), so the coboundary
+ streams of dimension 1 read them off. A column with 32 streams (--sweep N, --sweep never) is
+ continued step by step, as in ripser-forest, with the working column f as one bit per edge:
+ in the step of e = {a, b} with partner p, rule 1 says f(e) = f(ap) + f(bp), and by rule 2 the
+ pivot is the first critical triangle e + {w} of the step with f(e) + f(aw) + f(bw) = 1 that no
+ column owns. The ranks of {a, p}, {b, p}, {a, w} and {b, w} are stored, so a step costs a few
+ bit tests.
+
+ Dimensions 2 and higher. Coboundary streams as in ripser-forest (upper and critical cofacets
+ only, in filtration order, classified when they are needed), from merged lists: a stream first
+ has a lower bound from the ranks of the edges at its vertices; when that is reached, the
+ common neighbours of its vertices are merged and sorted by the key of their cofacets, and each
+ is classified when it becomes the head.
+*/
+
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+#include <sys/mman.h>
+
+// Allocator for large arrays: 2 MiB alignment and transparent huge pages (madvise).
+template <class T> struct HugeAlloc {
+    typedef T value_type;
+    HugeAlloc() {}
+    template <class U> HugeAlloc(const HugeAlloc<U>&) {}
+    T* allocate(size_t k) {
+        const size_t bytes = k * sizeof(T);
+        void* ptr = nullptr;
+#ifndef NO_HUGE_PAGES
+        if (bytes >= (1u << 21)) {
+            if (posix_memalign(&ptr, 1u << 21, bytes)) throw std::bad_alloc();
+#ifdef MADV_HUGEPAGE
+            madvise(ptr, bytes, MADV_HUGEPAGE);
+#endif
+        } else
+#endif
+        if (!(ptr = malloc(bytes ? bytes : 1)))
+            throw std::bad_alloc();
+        return static_cast<T*>(ptr);
+    }
+    void deallocate(T* q, size_t) { free(q); }
+    // resize() default-initialises: no zeroing of arrays that are overwritten anyway
+    template <class U> void construct(U* p) { ::new ((void*)p) U; }
+    template <class U, class A> void construct(U* p, A&& a) { ::new ((void*)p) U(std::forward<A>(a)); }
+    template <class U> bool operator==(const HugeAlloc<U>&) const { return true; }
+    template <class U> bool operator!=(const HugeAlloc<U>&) const { return false; }
+};
+template <class T> using hvec = std::vector<T, HugeAlloc<T>>;
+
+typedef float value_t;
+typedef int64_t index_t;
+typedef int32_t rank_t;
+static const rank_t RINF = std::numeric_limits<int32_t>::max();
+static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
+#ifndef RADIX_BITS
+#define RADIX_BITS 8
+#endif
+// Order of edges of equal length (option --ties): 0 by increasing CNS index (the default), 1 by
+// decreasing CNS index, 2 pseudo-randomly, by a hash of the edge and then by increasing CNS
+// index, 3 lexicographically, by the smaller and then the larger vertex.
+#ifndef TIE_ORDER
+#define TIE_ORDER 0
+#endif
+// A column of dimension 1 is continued step by step once it has SWEEP_AFTER streams and the
+// steps that are left up to the last edge number at most SWEEP_STEPS per stream: a sweep costs
+// one step per edge, whatever the working column holds, and the streams cost by what it holds.
+// --sweep N sweeps from N streams on without the second condition, --sweep never not at all.
+#ifndef SWEEP_AFTER
+#define SWEEP_AFTER 32
+#endif
+#ifndef SWEEP_STEPS
+#define SWEEP_STEPS 32
+#endif
+static int tie_order = TIE_ORDER;
+static inline uint32_t tie_hash(uint32_t lo, uint32_t hi) {
+    uint64_t z = ((uint64_t)hi << 32 | lo) + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return (uint32_t)((z ^ (z >> 31)) >> 32);
+}
+
+#ifdef COUNT_WORK
+#define WORK(x) (++work.x)
+#define WORK_ADD(x, k) (work.x += (k))
+struct Work {
+    unsigned long long columns = 0, streams = 0, heads = 0, lower_skipped = 0, merged = 0, materialized = 0,
+                       candidates = 0, apparent_reductions = 0, collisions = 0, readds = 0, pairs = 0,
+                       classify_scans = 0, critical_cells = 0, emergent = 0, sweeps = 0, sweep_steps = 0, sweep_tests = 0,
+                       sweep_flips = 0, lune_merged = 0, lune_vertices = 0, attention = 0, rows = 0;
+    ~Work() {
+        fprintf(stderr,
+                "WORK {\"columns\":%llu,\"streams\":%llu,\"heads\":%llu,\"lower_skipped\":%llu,\"merged\":%llu,"
+                "\"materialized\":%llu,\"candidates\":%llu,\"apparent_reductions\":%llu,\"collisions\":%llu,"
+                "\"readds\":%llu,\"pairs\":%llu,\"classify_scans\":%llu,\"critical_cells\":%llu,\"emergent\":%llu,\"sweeps\":%llu,"
+                "\"sweep_steps\":%llu,\"sweep_tests\":%llu,\"sweep_flips\":%llu,\"lune_merged\":%llu,"
+                "\"lune_vertices\":%llu,\"attention\":%llu,\"rows\":%llu}\n",
+                columns, streams, heads, lower_skipped, merged, materialized, candidates, apparent_reductions,
+                collisions, readds, pairs, classify_scans, critical_cells, emergent, sweeps, sweep_steps, sweep_tests,
+                sweep_flips, lune_merged, lune_vertices, attention, rows);
+    }
+} work;
+#else
+#define WORK(x) ((void)0)
+#define WORK_ADD(x, k) ((void)0)
+#endif
+
+#ifdef PHASE_TIMES
+static double phase_now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static double phase_t0 = phase_now();
+#define PHASE(name) do { const double t1 = phase_now(); fprintf(stderr, "PHASE %s %.4f\n", name, t1 - phase_t0); phase_t0 = t1; } while (0)
+#else
+#define PHASE(name) do {} while (0)
+#endif
+
+static inline int ctz64(uint64_t x) { return __builtin_ctzll(x); }
+
+struct Binomial {
+    std::vector<index_t> t;
+    int kmax = 0;
+    // returns false if some binomial(i, j), i <= n, j <= k, overflows index_t
+    bool init(int n, int k) {
+        kmax = k;
+        t.assign((size_t)(n + 1) * (k + 1), 0);
+        bool ok = true;
+        for (int i = 0; i <= n; ++i) {
+            t[(size_t)i * (k + 1)] = 1;
+            for (int j = 1; j <= std::min(i, k); ++j) {
+                const index_t a = t[(size_t)(i - 1) * (k + 1) + j - 1];
+                const index_t b = j < i ? t[(size_t)(i - 1) * (k + 1) + j] : 0;
+                ok = ok && a <= std::numeric_limits<index_t>::max() - b;
+                t[(size_t)i * (k + 1) + j] = ok ? a + b : 0;
+            }
+        }
+        return ok;
+    }
+    inline index_t operator()(int i, int j) const { return t[(size_t)i * (kmax + 1) + j]; }
+};
+
+static inline index_t cns_of(const int32_t* v, int m, const Binomial& B) {
+    index_t c = 0;
+    for (int k = 0; k < m; ++k) c += B(v[k], k + 1);
+    return c;
+}
+
+enum CellType : uint8_t { LOWER = 0, UPPER = 1, CRITICAL = 2 };
+
+static inline bool key_less(rank_t a, index_t ac, rank_t b, index_t bc) {
+    return a < b || (a == b && ac < bc);
+}
+
+// Ripser's output with std::cout.precision(10), written through a buffer
+struct Out {
+    std::vector<char> buf;
+    float ratio = 1;
+    Out() { buf.reserve(1 << 20); }
+    void str(const char* s) { buf.insert(buf.end(), s, s + strlen(s)); }
+    void num(value_t x) {
+        char t[32];
+        int k = snprintf(t, sizeof t, "%.10g", (double)x);
+        buf.insert(buf.end(), t, t + k);
+    }
+    void bar(value_t b, value_t d) {
+        str(" [");
+        num(b);
+        str(",");
+        num(d);
+        str(")\n");
+    }
+    void inf(value_t b) {
+        str(" [");
+        num(b);
+        str(", )\n");
+    }
+    ~Out() {
+        fwrite(buf.data(), 1, buf.size(), stdout);
+        fflush(stdout);
+    }
+};
+static Out out;
+
+// order-preserving uint32 key of a float, and its inverse
+static inline uint32_t fkey(value_t x) {
+    uint32_t b;
+    std::memcpy(&b, &x, 4);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+static inline value_t fval(uint32_t k) {
+    const uint32_t b = (k & 0x80000000u) ? (k & 0x7fffffffu) : ~k;
+    value_t x;
+    std::memcpy(&x, &b, 4);
+    return x;
+}
+
+// an edge of the input: vertices lo < hi and the key of its length
+struct RawEdge {
+    uint32_t lo, hi, key;
+};
+
+struct Engine {
+    int n = 0, dim_max = 1;
+    value_t threshold = 0;
+    // edges in filtration order
+    size_t E = 0;
+    hvec<int32_t> elo, ehi;
+    hvec<value_t> elen;
+    // Per vertex v, its neighbours in increasing order: entries (neighbour << 32 | rank of the
+    // edge) at [aoff[v], aoff[v + 1]).
+    std::vector<uint32_t> aoff;
+    hvec<uint64_t> adj;
+    // Per vertex, its edges in order of rank, at the same offsets: entries (rank << 32 |
+    // neighbour).
+    hvec<uint64_t> nl;
+    // Per edge: its partner (the smallest vertex of its lune, or -1), the ranks of the edges from
+    // its smaller and its larger vertex to the partner, and where its critical triangles begin.
+    struct Step {
+        rank_t pa, pb;
+        int32_t partner;
+        uint32_t c2;
+    };
+    hvec<Step> step;  // E + 1 entries
+    // The critical triangles e + {w} of the step of the edge e of rank r, at [step[r].c2,
+    // step[r + 1].c2) in increasing order of w: w, the ranks of the edges from the smaller and
+    // the larger vertex of e to w, and the first cofacet of the triangle (see NO_FIRST).
+    struct Crit2 {
+        int32_t w;
+        rank_t ra, rb;
+        uint32_t first;
+    };
+    std::vector<Crit2> c2;
+    // The first cofacet of a critical simplex sigma: all cofacets in the step of sigma are upper
+    // or critical, so the first of them, sigma + {w} with the smallest w, is the first entry of
+    // the coboundary of sigma without its lower cofacets. Stored as (w << 1 | 1 if critical), or
+    // NO_FIRST if the step holds no cofacet of sigma (or it was not looked for).
+    static const uint32_t NO_FIRST = 0xffffffffu;
+    // The upper and critical triangles that contain the edge of rank r as an edge other than
+    // their maximal one, at [coboff[r], coboff[r + 1]): (rank of the maximal edge << 1 | 1 if
+    // critical), in increasing order. Such a triangle is the union of the two edges.
+    hvec<uint32_t> coboff;
+    hvec<uint32_t> cob;
+    std::vector<uint8_t> mst;
+    Binomial B;
+    // critical cells by dimension (vertices ascending, rank of the step), in filtration order
+    std::vector<rank_t> crit_edges;
+    std::vector<std::vector<int32_t>> crit_v;
+    std::vector<std::vector<rank_t>> crit_r;
+    std::vector<std::vector<uint32_t>> crit_f;  // first cofacets
+    long long sweep_after = SWEEP_AFTER;
+    bool sweep_auto = true;
+
+    inline const uint64_t* abegin(int v) const { return adj.data() + aoff[v]; }
+    inline const uint64_t* aend(int v) const { return adj.data() + aoff[v + 1]; }
+    // first entry of [b, e) with neighbour >= w
+    static inline const uint64_t* seek(const uint64_t* b, const uint64_t* e, int w) {
+        const uint64_t key = (uint64_t)(uint32_t)w << 32;
+        size_t len = (size_t)(e - b);
+        if (!len) return b;
+        while (len > 1) {
+            const size_t half = len >> 1;
+            b += b[half - 1] < key ? half : 0;  // no branch
+            len -= half;
+        }
+        return b + (*b < key);
+    }
+    // rank of the edge {u, w}, looked up in the list of u; RINF if there is none
+    inline rank_t rk(int u, int w) const {
+        const uint64_t* e = aend(u);
+        const uint64_t* it = seek(abegin(u), e, w);
+        return it < e && (int)(*it >> 32) == w ? (rank_t)(uint32_t)*it : RINF;
+    }
+
+#ifndef NDEBUG
+    // ------------------------------------------------------------------
+    // Brute-force reference, used only by assertion builds
+    // ------------------------------------------------------------------
+    // rank of the maximal edge of the simplex v[0..k-1] (RINF if it is not a simplex)
+    rank_t brute_key(const int32_t* v, int k, int* iu = nullptr, int* iv = nullptr) const {
+        rank_t K = -1;
+        for (int i = 0; i < k; ++i)
+            for (int j = i + 1; j < k; ++j) {
+                const rank_t r = rk(v[i], v[j]);
+                if (r == RINF) return RINF;
+                if (r > K) {
+                    K = r;
+                    if (iu) *iu = i, *iv = j;
+                }
+            }
+        return K;
+    }
+    // x is joined by edges of rank < K to every vertex of v[0..k-1] other than skip
+    bool brute_adj(int x, const int32_t* v, int k, int skip, rank_t K) const {
+        for (int i = 0; i < k; ++i)
+            if (v[i] != skip && (v[i] == x || rk(x, v[i]) >= K)) return false;
+        return true;
+    }
+    // type in the generation forest of the simplex with sorted vertices v[0..k-1], k >= 3:
+    // lower iff it has a child, upper iff it is the first child of its parent
+    CellType brute_type(const int32_t* v, int k) const {
+        int iu = -1, iv = -1;
+        const rank_t K = brute_key(v, k, &iu, &iv);
+        int m = -1;
+        for (int i = 0; i < k && m < 0; ++i)
+            if (i != iu && i != iv) m = v[i];
+        bool child = false, earlier_sibling = false;
+        for (int x = 0; x < m; ++x) {
+            child = child || brute_adj(x, v, k, -1, K);
+            earlier_sibling = earlier_sibling || brute_adj(x, v, k, m, K);
+        }
+        return child ? LOWER : earlier_sibling ? CRITICAL : UPPER;
+    }
+    // The upper and critical cofacets of the simplex v[0..q-1] with key > (sK, sC), in filtration
+    // order: what a coboundary stream has to deliver.
+    struct Expect {
+        rank_t K;
+        index_t C;
+        uint8_t t;
+    };
+    std::vector<Expect> brute_coboundary(const int32_t* v, int q, rank_t sK, index_t sC) const {
+        std::vector<Expect> L;
+        int32_t tau[MAXV];
+        for (int w = 0; w < n; ++w) {
+            bool in = false;
+            for (int i = 0; i < q; ++i) in = in || v[i] == w;
+            if (in) continue;
+            const index_t c = cns_with(v, q, w, tau);
+            const rank_t K = brute_key(tau, q + 1);
+            if (K == RINF || !key_less(sK, sC, K, c)) continue;
+            const CellType t = brute_type(tau, q + 1);
+            if (t != LOWER) L.push_back({K, c, (uint8_t)t});
+        }
+        std::sort(L.begin(), L.end(), [](const Expect& a, const Expect& b) { return key_less(a.K, a.C, b.K, b.C); });
+        return L;
+    }
+    std::vector<std::vector<Expect>> dbg_list;
+    std::vector<size_t> dbg_pos;
+    void dbg_init(int id, const int32_t* v, int q, rank_t sK, index_t sC) {
+        if ((int)dbg_list.size() <= id) dbg_list.resize(id + 1), dbg_pos.resize(id + 1);
+        dbg_list[id] = brute_coboundary(v, q, sK, sC);
+        dbg_pos[id] = 0;
+    }
+    // the head (hK, hC) of stream id: an exact head is the next expected cofacet, a lower bound
+    // does not exceed it, and an exhausted stream has none left
+    void dbg_head(int id, rank_t hK, index_t hC) const {
+        const std::vector<Expect>& L = dbg_list[id];
+        const size_t i = dbg_pos[id];
+        if (hK == RINF) assert(i == L.size());
+        else if (hC < 0) assert(i == L.size() || L[i].K >= hK);
+        else assert(i < L.size() && L[i].K == hK && L[i].C == hC);
+    }
+    void dbg_consume(int id, rank_t hK, index_t hC, uint8_t t) {
+        dbg_head(id, hK, hC);
+        assert(hC >= 0 && dbg_list[id][dbg_pos[id]].t == t);
+        ++dbg_pos[id];
+    }
+#endif
+
+    inline index_t cns_with(const int32_t* v, int q, int32_t w, int32_t* o) const {
+        int i = 0, k = 0;
+        while (i < q && v[i] < w) o[k++] = v[i++];
+        o[k++] = w;
+        while (i < q) o[k++] = v[i++];
+        return cns_of(o, q + 1, B);
+    }
+    inline index_t tri_index(int a, int b, int w) const {
+        int32_t x0 = a, x1 = b, x2 = w;
+        if (w < x0) x2 = x1, x1 = x0, x0 = w;
+        else if (w < x1) x2 = x1, x1 = w;
+        return B(x0, 1) + B(x1, 2) + B(x2, 3);
+    }
+
+    // ------------------------------------------------------------------
+    // Edges in filtration order, and the lists of neighbours
+    // ------------------------------------------------------------------
+    // raw: the edges up to the threshold, each pair of vertices at most once unless duplicates
+    // is set; cns_sorted: they come by increasing hi and then lo
+    void set_edges(std::vector<RawEdge>& raw, bool cns_sorted) {
+        std::vector<RawEdge> tmp;
+        // stable counting sort by a vertex
+        auto by_vertex = [&](bool hi) {
+            std::vector<uint32_t> c(n + 1, 0);
+            for (const RawEdge& e : raw) ++c[(hi ? e.hi : e.lo) + 1];
+            for (int v = 0; v < n; ++v) c[v + 1] += c[v];
+            tmp.resize(raw.size());
+            for (const RawEdge& e : raw) tmp[c[hi ? e.hi : e.lo]++] = e;
+            raw.swap(tmp);
+        };
+        // stable LSD radix sort by a 32-bit key
+        auto by_key = [&](bool hash) {
+            const uint32_t R = 1u << RADIX_BITS, M = R - 1;
+            std::vector<uint32_t> c(R + 1);
+            tmp.resize(raw.size());
+            for (int sh = 0; sh < 32; sh += RADIX_BITS) {
+                std::fill(c.begin(), c.end(), 0);
+                for (const RawEdge& e : raw) ++c[(((hash ? tie_hash(e.lo, e.hi) : e.key) >> sh) & M) + 1];
+                bool one = false;
+                for (uint32_t d = 0; d < R; ++d) one = one || c[d + 1] == raw.size();
+                if (one) continue;
+                for (uint32_t d = 0; d < R; ++d) c[d + 1] += c[d];
+                for (const RawEdge& e : raw) tmp[c[((hash ? tie_hash(e.lo, e.hi) : e.key) >> sh) & M]++] = e;
+                raw.swap(tmp);
+            }
+        };
+        if (!cns_sorted) {
+            bool sorted = true;
+            for (size_t i = 1; i < raw.size() && sorted; ++i)
+                sorted = raw[i - 1].hi < raw[i].hi || (raw[i - 1].hi == raw[i].hi && raw[i - 1].lo < raw[i].lo);
+            if (!sorted) {
+                by_vertex(false);
+                by_vertex(true);
+                // a pair given several times keeps its smallest length
+                size_t k = 0;
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    if (k && raw[k - 1].hi == raw[i].hi && raw[k - 1].lo == raw[i].lo)
+                        raw[k - 1].key = std::min(raw[k - 1].key, raw[i].key);
+                    else
+                        raw[k++] = raw[i];
+                }
+                raw.resize(k);
+            }
+        }
+        if (tie_order == 1) std::reverse(raw.begin(), raw.end());
+        else if (tie_order == 3) by_vertex(false);
+        else if (tie_order == 2) by_key(true);
+        if (!raw.empty()) by_key(false);
+        E = raw.size();
+        elo.resize(E);
+        ehi.resize(E);
+        elen.resize(E);
+        aoff.assign(n + 2, 0);
+        for (size_t r = 0; r < E; ++r) {
+            elo[r] = (int32_t)raw[r].lo;
+            ehi[r] = (int32_t)raw[r].hi;
+            elen[r] = fval(raw[r].key);
+            ++aoff[raw[r].lo + 2];
+            ++aoff[raw[r].hi + 2];
+        }
+        std::vector<RawEdge>().swap(raw);
+        std::vector<RawEdge>().swap(tmp);
+        // lists: filled in order of rank, then sorted by neighbour
+        for (int v = 0; v < n; ++v) aoff[v + 2] += aoff[v + 1];
+#ifdef NDEBUG
+        const bool lists = dim_max >= 2;  // the lists by neighbour serve the streams above dimension 1
+#else
+        const bool lists = true;
+#endif
+        if (lists) adj.resize(2 * E + 8);
+        nl.resize(2 * E + 8);
+        for (size_t r = 0; r < E; ++r) {
+            const uint32_t qa = aoff[elo[r] + 1]++, qb = aoff[ehi[r] + 1]++;
+            nl[qa] = (uint64_t)r << 32 | (uint32_t)ehi[r];
+            nl[qb] = (uint64_t)r << 32 | (uint32_t)elo[r];
+        }
+        aoff.pop_back();  // aoff[v + 1] is now the end of the list of v
+        if (lists) {
+            // The lists by neighbour: the vertices w in increasing order hand themselves to their
+            // neighbours.
+            std::vector<uint32_t> at(aoff.begin(), aoff.end() - 1);
+            for (int w = 0; w < n; ++w)
+                for (uint32_t q = aoff[w]; q < aoff[w + 1]; ++q)
+                    adj[at[(uint32_t)nl[q]]++] = (uint64_t)(uint32_t)w << 32 | (nl[q] >> 32);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Dimension 0 and the forward pass over the generation forest
+    // ------------------------------------------------------------------
+    // The steps are worked off vertex by vertex: for a vertex a, the steps of the edges {a, b}
+    // with a < b. The lune of such an edge lies in the neighbours of a, so these steps only ask
+    // for ranks of pairs of neighbours of a. The neighbours of a are numbered, and for a
+    // neighbour x the ranks of the edges from x to the other neighbours of a are written into a
+    // row when they are first asked for (one pass over the list of x).
+    int D = 2;  // highest dimension of the critical cells that are listed
+    rank_t cur = 0;
+    int32_t cur_lo = 0, cur_hi = 0;
+    // the lune of the step in work, with the ranks of the edges to the two vertices of the edge
+    // and the numbers of its vertices among the neighbours of a; sorted above dimension 2
+    struct LuneVertex {
+        int32_t x;
+        rank_t ra, rb;
+        uint32_t k;
+        bool operator<(const LuneVertex& o) const { return x < o.x; }
+    };
+    std::vector<LuneVertex> lune;
+    int L = 0;
+    std::vector<uint64_t> mark;    // mark[w] == (a + 1) << 32 | rank of {a, w} iff w is a neighbour of a
+    std::vector<uint32_t> lidx;    // the number of a neighbour of a
+    std::vector<int32_t> lrid;     // per neighbour of a: its row in lrows, or -1
+    std::vector<rank_t> lrows;     // rows of ranks, da entries each (RINF: no edge)
+    uint32_t da = 0, nlrows = 0, taga = 0;
+    std::vector<rank_t> stamp;     // stamp[w] == cur + 1 iff w is in the lune
+    std::vector<uint64_t> rows, scratch;  // rows: bit j of row i iff x_j and x_i are joined by an earlier edge
+    std::vector<uint8_t> built;
+    std::vector<int32_t> stack;
+    int LW = 0;
+    // critical cells as they are found, with the ranks of their steps; sorted by rank at the end
+    struct Found2 {
+        rank_t r;
+        Crit2 c;
+    };
+    std::vector<Found2> found2;
+    std::vector<std::vector<int32_t>> found_v;
+    std::vector<std::vector<rank_t>> found_r;
+    std::vector<std::vector<uint32_t>> found_f;
+
+    // the ranks of the edges from x, the neighbour of a with number k, to the neighbours of a
+    const rank_t* link_row(int x, uint32_t k) {
+        if (lrid[k] >= 0) return &lrows[(size_t)lrid[k] * da];
+        lrid[k] = (int32_t)nlrows++;
+        if (lrows.size() < (size_t)nlrows * da) lrows.resize(std::max((size_t)nlrows * da, 2 * lrows.size()));
+        rank_t* row = &lrows[(size_t)lrid[k] * da];
+        std::fill(row, row + da, RINF);
+        WORK(rows);
+        const uint64_t* it = nl.data() + aoff[x];
+        for (const uint64_t* e = nl.data() + aoff[x + 1]; it < e; ++it) {
+            const uint32_t y = (uint32_t)*it;
+            if ((uint32_t)(mark[y] >> 32) == taga) row[lidx[y]] = (rank_t)(*it >> 32);
+        }
+        return row;
+    }
+    // row i: the positions j with x_j an earlier neighbour of x_i
+    const uint64_t* row(int i) {
+        uint64_t* r = &rows[(size_t)i * LW];
+        if (built[i]) return r;
+        built[i] = 1;
+        const rank_t* lr = link_row(lune[i].x, lune[i].k);
+        const LuneVertex* lv = lune.data();
+        for (int j0 = 0; j0 < L; j0 += 64) {
+            uint64_t bits = 0;
+            for (int j = j0; j < std::min(L, j0 + 64); ++j) bits |= (uint64_t)(lr[lv[j].k] < cur) << (j - j0);
+            r[j0 >> 6] = bits;
+        }
+        return r;
+    }
+    // bits below position x of word t of a set
+    static inline uint64_t below(uint64_t word, int t, int x) {
+        return t < (x >> 6) ? word : t == (x >> 6) ? word & (((uint64_t)1 << (x & 63)) - 1) : 0;
+    }
+    // The first cofacet of the critical simplex e + {x_i : i in stack[0..depth-1]} (positions
+    // decreasing): the first position above the last one whose vertex is joined to all of them.
+    // It is critical iff some position below the last one is joined to it and to all but the last
+    // one; cand holds the positions below stack[depth-2] that are joined to all but the last one.
+    uint32_t first_cofacet(const uint64_t* cand, int depth) {
+        const int x = stack[depth - 1];
+        const uint64_t* r[MAXV];
+        for (int k = 0; k < depth; ++k) r[k] = row(stack[k]);
+        for (int t = x >> 6; t < LW; ++t) {
+            uint64_t u = r[0][t];
+            for (int k = 1; k < depth; ++k) u &= r[k][t];
+            if (t == (x >> 6)) u &= ~(((uint64_t)2 << (x & 63)) - 1);
+            if (!u) continue;
+            const int w = t * 64 + ctz64(u);
+            const uint64_t* rw = row(w);
+            uint64_t sibling = 0;
+            for (int s = 0; s <= (x >> 6) && !sibling; ++s) sibling = below(cand[s] & rw[s], s, x);
+            return (uint32_t)lune[w].x << 1 | (sibling ? 1 : 0);
+        }
+        return NO_FIRST;
+    }
+    // the critical simplex e + {x_i : i in stack[0..depth-1]} (positions decreasing)
+    void record_critical(int dim, int depth, uint32_t first) {
+        WORK(critical_cells);
+        if (dim == 2) {
+            const LuneVertex& v = lune[stack[0]];
+            found2.push_back({cur, {v.x, v.ra, v.rb, first}});
+            return;
+        }
+        int32_t tmp[MAXV];
+        int m = 0, i = 0, j = depth - 1;
+        const int32_t base[2] = {cur_lo, cur_hi};
+        while (i < 2 && j >= 0) tmp[m++] = base[i] < lune[stack[j]].x ? base[i++] : lune[stack[j--]].x;
+        while (i < 2) tmp[m++] = base[i++];
+        while (j >= 0) tmp[m++] = lune[stack[j--]].x;
+        found_v[dim].insert(found_v[dim].end(), tmp, tmp + m);
+        found_r[dim].push_back(cur);
+        found_f[dim].push_back(first);
+    }
+    // children of the node e + {x_i : i in stack[0..depth-1]}: cand holds their positions (not
+    // empty), all below stack[depth-1]
+    void walk(const uint64_t* cand, int nw, int depth) {
+        int first = -1;
+        for (int w = 0; w < nw && first < 0; ++w)
+            if (cand[w]) first = w * 64 + ctz64(cand[w]);
+        const int dim = depth + 2;
+        uint64_t* nxt = &scratch[(size_t)(depth + 1) * LW];
+        for (int w = first >> 6; w < nw; ++w) {
+            uint64_t bits = cand[w];
+            if (w == (first >> 6)) bits &= ~((uint64_t)1 << (first & 63));
+            while (bits) {
+                const int x = w * 64 + ctz64(bits);
+                bits &= bits - 1;
+                const uint64_t* rx = row(x);
+                uint64_t any = 0;
+                if (dim == D) {
+                    for (int t = 0; t <= w && !any; ++t) any = below(cand[t] & rx[t], t, x);
+                } else
+                    for (int t = 0; t <= w; ++t) any |= nxt[t] = below(cand[t] & rx[t], t, x);
+                if (any && dim == D) continue;  // it has a child
+                stack[depth] = x;
+                if (!any) record_critical(dim, depth + 1, first_cofacet(cand, depth + 1));
+                else walk(nxt, w + 1, depth + 1);
+            }
+        }
+    }
+    // the step of the edge of rank cur with partner lune[ip].x, whose lune has at least two vertices
+    void forward_step(int ip) {
+        if (D == 2) {
+            // x is lower if it is joined to the partner; otherwise look for another neighbour
+            const rank_t tag = cur + 1;
+            const rank_t* lp = link_row(lune[ip].x, lune[ip].k);
+            const size_t f0 = found2.size();
+            bool stamped = false;
+            for (int i = 0; i < L; ++i) {
+                if (i == ip || lp[lune[i].k] < cur) continue;
+                const int x = lune[i].x;
+                if (!stamped) {
+                    for (int j = 0; j < L; ++j) stamp[lune[j].x] = tag;
+                    stamped = true;
+                }
+                // The earlier neighbours of x from the nearest on: one in the lune below x makes
+                // e + {x} lower (it tends to come early). Otherwise the triangle is critical, and
+                // the smallest one in the lune above x gives its first cofacet.
+                WORK(attention);
+                int w1 = std::numeric_limits<int>::max();
+                bool lower = false;
+                const uint64_t* it = nl.data() + aoff[x];
+                for (const uint64_t* e = nl.data() + aoff[x + 1]; it < e && (rank_t)(*it >> 32) < cur; ++it) {
+                    const int w = (int)(uint32_t)*it;
+                    if (stamp[w] != tag) continue;
+                    if (w < x) {
+                        lower = true;
+                        break;
+                    }
+                    w1 = std::min(w1, w);
+                }
+                if (lower) continue;
+                uint32_t first = NO_FIRST;
+                if (dim_max >= 2 && w1 != std::numeric_limits<int>::max()) {
+                    // e + {x, w1} is critical iff a lune vertex below x is an earlier neighbour of w1
+                    bool sibling = false;
+                    const uint64_t* jt = nl.data() + aoff[w1];
+                    for (const uint64_t* e = nl.data() + aoff[w1 + 1]; jt < e && (rank_t)(*jt >> 32) < cur && !sibling; ++jt) {
+                        const int y = (int)(uint32_t)*jt;
+                        sibling = y < x && stamp[y] == tag;
+                    }
+                    first = (uint32_t)w1 << 1 | (sibling ? 1 : 0);
+                }
+                WORK(critical_cells);
+                found2.push_back({cur, {x, lune[i].ra, lune[i].rb, first}});
+            }
+            if (found2.size() - f0 > 1)
+                std::sort(found2.begin() + f0, found2.end(), [](const Found2& u, const Found2& v) { return u.c.w < v.c.w; });
+            return;
+        }
+        std::sort(lune.begin(), lune.begin() + L);
+        LW = (L + 63) >> 6;
+        if (rows.size() < (size_t)L * LW) rows.resize((size_t)L * LW);
+        std::fill(rows.begin(), rows.begin() + (size_t)L * LW, (uint64_t)0);
+        built.assign(L, 0);
+        if (scratch.size() < (size_t)(D + 2) * LW) scratch.resize((size_t)(D + 2) * LW);
+        uint64_t* cand = &scratch[0];
+        for (int t = 0; t < LW; ++t) cand[t] = ~(uint64_t)0;
+        if (L & 63) cand[LW - 1] = ((uint64_t)1 << (L & 63)) - 1;
+        walk(cand, LW, 0);
+    }
+
+    // spanning forest, partners and critical cells
+    void forward() {
+        D = std::max(dim_max, 2);
+        mst.assign(E, 0);
+        std::vector<int32_t> uf(n);
+        for (int i = 0; i < n; ++i) uf[i] = i;
+        auto find = [&](int x) {
+            while (uf[x] != x) x = uf[x] = uf[uf[x]];
+            return x;
+        };
+        int components = n;
+        out.str("persistence intervals in dim 0:\n");
+        for (size_t r = 0; r < E && components > 1; ++r) {
+            const int fa = find(elo[r]), fb = find(ehi[r]);
+            if (fa == fb) continue;
+            uf[std::max(fa, fb)] = std::min(fa, fb);
+            mst[r] = 1;
+            --components;
+            if (elen[r] != 0) out.bar(0, elen[r]);
+        }
+        for (int c = 0; c < components; ++c) out.inf(0);
+        if (dim_max == 0) return;
+        PHASE("spanning forest");
+
+        stack.assign(D + 2, 0);
+        crit_v.assign(D + 2, {});
+        crit_r.assign(D + 2, {});
+        crit_f.assign(D + 2, {});
+        found_v.assign(D + 2, {});
+        found_r.assign(D + 2, {});
+        found_f.assign(D + 2, {});
+        mark.assign(n, 0);
+        lidx.assign(n, 0);
+        stamp.assign(n, 0);
+        uint32_t dmax = 0;
+        for (int v = 0; v < n; ++v) dmax = std::max(dmax, aoff[v + 1] - aoff[v]);
+        lune.resize(dmax + 1);
+        lrid.resize(dmax + 1);
+        std::vector<uint64_t> scan_entry(dmax + 1), scan_mark(dmax + 1);
+        uint64_t *const sw = scan_entry.data(), *const sm = scan_mark.data();
+        step.resize(E + 1);
+        const uint64_t* const mk = mark.data();
+        for (int a = 0; a < n; ++a) {
+            const uint64_t* la = nl.data() + aoff[a];
+            da = aoff[a + 1] - aoff[a];
+            taga = (uint32_t)a + 1;
+            for (uint32_t k = 0; k < da; ++k) {
+                const uint32_t w = (uint32_t)la[k];
+                mark[w] = (uint64_t)taga << 32 | (la[k] >> 32);
+                lidx[w] = k;
+                lrid[k] = -1;
+            }
+            nlrows = 0;
+            for (uint32_t k = 0; k < da; ++k) {
+                const int b = (int)(uint32_t)la[k];
+                if (b < a) continue;
+                const rank_t r = (rank_t)(la[k] >> 32);
+                // The lune: the neighbours of b through edges earlier than r that are neighbours
+                // of a through earlier edges. The list of b is in order of rank and holds the
+                // edge of rank r.
+                LuneVertex* lv = lune.data();
+                int cnt = 0, ip = 0;
+                const uint64_t* it = nl.data() + aoff[b];
+                const uint64_t base = (uint64_t)taga << 32;
+                for (; (rank_t)(*it >> 32) < r; ++it) {
+                    // every entry is written with its mark, and kept if the neighbour is in the
+                    // lune, that is, if the mark is that of a with a rank below r (no branch)
+                    const uint64_t e = *it, m = mk[(uint32_t)e];
+                    sw[cnt] = e;
+                    sm[cnt] = m;
+                    cnt += (int)(m - base < (uint64_t)r);
+                }
+                for (int i = 0; i < cnt; ++i) {
+                    lv[i].x = (int32_t)(uint32_t)sw[i];
+                    lv[i].ra = (rank_t)(uint32_t)sm[i];
+                    lv[i].rb = (rank_t)(sw[i] >> 32);
+                    lv[i].k = lidx[lv[i].x];
+                    ip = lv[i].x < lv[ip].x ? i : ip;
+                }
+                WORK_ADD(lune_merged, it - (nl.data() + aoff[b]));
+                WORK_ADD(lune_vertices, cnt);
+                Step& st = step[r];
+                if (!cnt) {
+                    st.pa = st.pb = st.partner = -1;
+                    continue;
+                }
+                st.partner = lv[ip].x;
+                st.pa = lv[ip].ra;
+                st.pb = lv[ip].rb;
+                if (cnt == 1) continue;
+                L = cnt;
+                cur = r;
+                cur_lo = a;
+                cur_hi = b;
+                forward_step(ip);
+            }
+        }
+        PHASE("steps");
+        for (size_t r = 0; r < E; ++r)
+            if (step[r].partner < 0 && !mst[r]) crit_edges.push_back((rank_t)r);
+        // the critical triangles by step (those of a step are together)
+        for (size_t r = 0; r <= E; ++r) step[r].c2 = 0;
+        for (const Found2& f : found2) ++step[f.r + 1].c2;
+        for (size_t r = 0; r < E; ++r) step[r + 1].c2 += step[r].c2;
+        c2.resize(found2.size());
+        for (size_t i = 0; i < found2.size();) {
+            size_t j = i;
+            uint32_t at = step[found2[i].r].c2;
+            while (j < found2.size() && found2[j].r == found2[i].r) c2[at++] = found2[j++].c;
+            i = j;
+        }
+        std::vector<Found2>().swap(found2);
+        if (dim_max >= 2) {
+            crit_v[2].reserve(3 * c2.size());
+            for (size_t r = 0; r < E; ++r)
+                for (uint32_t t = step[r].c2; t < step[r + 1].c2; ++t) {
+                    const int a = elo[r], b = ehi[r], x = c2[t].w;
+                    const int32_t tri[3] = {std::min(a, x), x < a ? a : std::min(b, x), std::max(b, x)};
+                    crit_v[2].insert(crit_v[2].end(), tri, tri + 3);
+                    crit_r[2].push_back((rank_t)r);
+                    crit_f[2].push_back(c2[t].first);
+                }
+        }
+        // the critical cells of the higher dimensions by step (a stable counting sort)
+        for (int dim = 3; dim <= dim_max; ++dim) {
+            const std::vector<rank_t>& fr = found_r[dim];
+            const size_t m = fr.size(), q = dim + 1;
+            std::vector<uint32_t> at(E + 1, 0);
+            for (size_t i = 0; i < m; ++i) ++at[fr[i] + 1];
+            for (size_t r = 0; r < E; ++r) at[r + 1] += at[r];
+            crit_v[dim].resize(m * q);
+            crit_r[dim].resize(m);
+            crit_f[dim].resize(m);
+            for (size_t i = 0; i < m; ++i) {
+                const uint32_t o = at[fr[i]]++;
+                std::memcpy(&crit_v[dim][o * q], &found_v[dim][i * q], q * sizeof(int32_t));
+                crit_r[dim][o] = fr[i];
+                crit_f[dim][o] = found_f[dim][i];
+            }
+            std::vector<int32_t>().swap(found_v[dim]);
+            std::vector<rank_t>().swap(found_r[dim]);
+            std::vector<uint32_t>().swap(found_f[dim]);
+        }
+        PHASE("sort critical cells");
+    }
+
+    // the coboundaries of the edges without their lower triangles and without the triangles of
+    // their own steps
+    void build_coboundaries() {
+        coboff.assign(E + 2, 0);
+        for (size_t K = 0; K < E; ++K) {
+            if (step[K].pa >= 0) ++coboff[step[K].pa + 2], ++coboff[step[K].pb + 2];
+            for (uint32_t t = step[K].c2; t < step[K + 1].c2; ++t) ++coboff[c2[t].ra + 2], ++coboff[c2[t].rb + 2];
+        }
+        for (size_t r = 0; r < E; ++r) coboff[r + 2] += coboff[r + 1];
+        cob.resize(coboff[E + 1] + 1);
+        for (size_t K = 0; K < E; ++K) {
+            if (step[K].pa >= 0) {
+                cob[coboff[step[K].pa + 1]++] = (uint32_t)K << 1;
+                cob[coboff[step[K].pb + 1]++] = (uint32_t)K << 1;
+            }
+            for (uint32_t t = step[K].c2; t < step[K + 1].c2; ++t) {
+                cob[coboff[c2[t].ra + 1]++] = (uint32_t)K << 1 | 1;
+                cob[coboff[c2[t].rb + 1]++] = (uint32_t)K << 1 | 1;
+            }
+        }
+        coboff.pop_back();
+    }
+
+    // ------------------------------------------------------------------
+    // Priority queue and hash table (as in ripser-forest)
+    // ------------------------------------------------------------------
+    struct HeapEntry {
+        rank_t K;
+        int32_t id;
+        index_t C;
+    };
+    struct HeapCmp {
+        bool operator()(const HeapEntry& a, const HeapEntry& b) const { return key_less(b.K, b.C, a.K, a.C); }
+    };
+    // Priority queue of stream heads: a radix heap on the rank K, since within a column keys are
+    // never pushed below the last popped key. Bucket i > 0 holds keys whose highest bit differing
+    // from the base `last` is bit i - 1; bucket 0 holds keys equal to it, as a binary heap on the
+    // CNS index. Peeking can raise the base above the last popped key; keys pushed below the base
+    // go to the small binary heap `low`, which then holds the minimum.
+    struct RadixHeap {
+        std::vector<HeapEntry> b[33];
+        std::vector<HeapEntry> low;
+        rank_t last = 0;
+        size_t sz = 0;
+        static inline int bucket(rank_t k, rank_t last) {
+            return k == last ? 0 : 32 - __builtin_clz((uint32_t)(k ^ last));
+        }
+        void clear() {
+            for (int i = 0; i < 33; ++i) b[i].clear();
+            low.clear();
+            last = 0;
+            sz = 0;
+        }
+        bool empty() const { return sz == 0; }
+        void push(const HeapEntry& e) {
+            if (e.K < last) {
+                low.push_back(e);
+                std::push_heap(low.begin(), low.end(), HeapCmp());
+                ++sz;
+                return;
+            }
+            const int i = bucket(e.K, last);
+            b[i].push_back(e);
+            if (!i) std::push_heap(b[0].begin(), b[0].end(), HeapCmp());
+            ++sz;
+        }
+        // the minimal entry (non-empty heap)
+        const HeapEntry& top() {
+            if (!low.empty()) return low.front();
+            if (b[0].empty()) {
+                int i = 1;
+                while (b[i].empty()) ++i;
+                rank_t m = b[i][0].K;
+                for (const HeapEntry& e : b[i]) m = std::min(m, e.K);
+                last = m;
+                for (const HeapEntry& e : b[i]) {
+                    const int j = bucket(e.K, last);
+                    b[j].push_back(e);
+                }
+                b[i].clear();
+                std::make_heap(b[0].begin(), b[0].end(), HeapCmp());
+            }
+            return b[0].front();
+        }
+        int pop() {
+            if (!low.empty()) {
+                std::pop_heap(low.begin(), low.end(), HeapCmp());
+                const int id = low.back().id;
+                low.pop_back();
+                --sz;
+                return id;
+            }
+            top();
+            std::pop_heap(b[0].begin(), b[0].end(), HeapCmp());
+            const int id = b[0].back().id;
+            b[0].pop_back();
+            --sz;
+            return id;
+        }
+    };
+
+    struct Hash {
+        std::vector<index_t> keys;
+        std::vector<int32_t> vals;
+        size_t mask = 0, count = 0;
+        void init(size_t cap) {
+            size_t c = 16;
+            while (c < 2 * cap + 16) c <<= 1;
+            keys.assign(c, -1);
+            vals.assign(c, 0);
+            mask = c - 1;
+            count = 0;
+        }
+        static inline size_t h(index_t k) { return (size_t)((uint64_t)k * 0x9E3779B97F4A7C15ull >> 20); }
+        int32_t get(index_t k) const {
+            for (size_t i = h(k) & mask;; i = (i + 1) & mask) {
+                if (keys[i] == k) return vals[i];
+                if (keys[i] == -1) return -1;
+            }
+        }
+        void put(index_t k, int32_t v) {
+            if (2 * (count + 1) > keys.size()) {
+                std::vector<index_t> ok;
+                std::vector<int32_t> ov;
+                ok.swap(keys);
+                ov.swap(vals);
+                init(ok.size());
+                for (size_t i = 0; i < ok.size(); ++i)
+                    if (ok[i] != -1) put(ok[i], ov[i]);
+            }
+            size_t i = h(k) & mask;
+            while (keys[i] != -1 && keys[i] != k) i = (i + 1) & mask;
+            if (keys[i] == -1) ++count;
+            keys[i] = k;
+            vals[i] = v;
+        }
+    };
+
+    // ------------------------------------------------------------------
+    // Dimension 1: coboundary streams from the stored lists
+    // ------------------------------------------------------------------
+    // The upper and critical cofacets of the edge of rank R with key > (sK, sC): first those of
+    // its own step (the apparent cofacet and the critical triangles of the step), then the
+    // entries of its list.
+    struct EdgeStream {
+        rank_t R, sK;
+        index_t sC;
+        int32_t a, b;
+        int32_t g1;         // own step: -1 before the apparent cofacet, k >= 0 before the k-th critical triangle, -2 done
+        uint32_t pos, end;  // the rest of the list
+        rank_t hK;          // head (RINF: none)
+        index_t hC;
+        uint8_t ht;
+    };
+    std::vector<EdgeStream> epool;
+    size_t nepool = 0;
+
+    void edge_stream_next(EdgeStream& s) const {
+        const rank_t R = s.R;
+        if (s.g1 != -2) {
+            if (s.g1 == -1) {
+                s.g1 = 0;
+                const index_t C = tri_index(s.a, s.b, step[R].partner);
+                if (key_less(s.sK, s.sC, R, C)) {
+                    s.hK = R, s.hC = C, s.ht = UPPER;
+                    return;
+                }
+            }
+            while (step[R].c2 + (uint32_t)s.g1 < step[R + 1].c2) {
+                const index_t C = tri_index(s.a, s.b, c2[step[R].c2 + (uint32_t)s.g1++].w);
+                if (key_less(s.sK, s.sC, R, C)) {
+                    s.hK = R, s.hC = C, s.ht = CRITICAL;
+                    return;
+                }
+            }
+            s.g1 = -2;
+        }
+        while (s.pos < s.end) {
+            const uint32_t x = cob[s.pos++];
+            const rank_t K = (rank_t)(x >> 1);
+            const int w = (elo[K] == s.a || elo[K] == s.b) ? ehi[K] : elo[K];
+            const index_t C = tri_index(s.a, s.b, w);
+            if (K == s.sK && C <= s.sC) continue;
+            s.hK = K, s.hC = C, s.ht = (x & 1) ? CRITICAL : UPPER;
+            return;
+        }
+        s.hK = RINF;
+    }
+    int make_edge_stream(rank_t R, rank_t sK, index_t sC) {
+        WORK(streams);
+        if (nepool == epool.size()) epool.emplace_back();
+        EdgeStream& s = epool[nepool++];
+        s.R = R, s.sK = sK, s.sC = sC;
+        s.a = elo[R], s.b = ehi[R];
+        s.g1 = (sK <= R && step[R].partner >= 0) ? -1 : -2;
+        s.pos = coboff[R], s.end = coboff[R + 1];
+        if (sK > R) s.pos = (uint32_t)(std::lower_bound(&cob[s.pos], &cob[s.end], (uint32_t)sK << 1) - &cob[0]);
+        edge_stream_next(s);
+#ifndef NDEBUG
+        const int32_t v[2] = {s.a, s.b};
+        dbg_init((int)nepool - 1, v, 2, sK, sC);
+        dbg_head((int)nepool - 1, s.hK, s.hC);
+#endif
+        if (s.hK == RINF) {
+            --nepool;
+            return -1;
+        }
+        return (int)nepool - 1;
+    }
+
+    // ------------------------------------------------------------------
+    // Dimension 1: following a working column edge by edge
+    // ------------------------------------------------------------------
+    // The working column f is a set of edges, one bit per rank. Suppose that its coboundary is 0
+    // on the triangles of all steps before that of the edge e = {a, b} of rank K, and let p be
+    // the partner of e.
+    // 1. The apparent cofacet e + {p} has the coefficient f(e) + f(ap) + f(bp). If it is 1, the
+    //    reduction by this apparent cofacet adds e to f. After that, f(e) = f(ap) + f(bp).
+    // 2. The first triangle e + {w} of the step with coefficient f(e) + f(aw) + f(bw) = 1 is
+    //    critical (see ../ripser-forest/README.md), so it is enough to look at the critical
+    //    triangles of the step, in order. Such a triangle is the pivot unless another column
+    //    owns it; then the reduction column of that column is added to f, and the search goes on.
+    std::vector<uint64_t> fbits;
+    std::vector<rank_t> ftouched;
+    inline bool fget(rank_t r) const { return ((fbits[(size_t)r >> 6] >> (r & 63)) & 1) != 0; }
+    inline void fflip(rank_t r) {
+        WORK(sweep_flips);
+        fbits[(size_t)r >> 6] ^= (uint64_t)1 << (r & 63);
+        ftouched.push_back(r);
+    }
+#ifndef NDEBUG
+    // every triangle of the step of the edge of rank K has coefficient 0 in the coboundary of f
+    void dbg_step_done(rank_t K) const {
+        const int a = elo[K], b = ehi[K];
+        for (int w = 0; w < n; ++w) {
+            if (w == a || w == b) continue;
+            const rank_t ra = rk(a, w), rb = rk(b, w);
+            if (ra < K && rb < K) assert(!(fget(K) ^ fget(ra) ^ fget(rb)));
+        }
+    }
+#endif
+    // Continue the reduction of a column of dimension 1 edge by edge. On entry the working column
+    // is given by wl (ranks, with multiplicity), and its coboundary is 0 on every triangle whose
+    // maximal edge has rank < K0. Returns true if there is a pivot (pK, pC); wl then holds the
+    // working column, each edge once. Returns false if the column has no pivot.
+    bool sweep_column(rank_t K0, std::vector<rank_t>& wl, const Hash& pivots, const std::vector<rank_t>& col_ranks,
+                      const std::vector<uint32_t>& col_start, rank_t& pK, index_t& pC) {
+        WORK(sweeps);
+        if (fbits.empty()) fbits.assign((E + 63) / 64 + 1, 0);
+        ftouched.clear();
+        std::sort(wl.begin(), wl.end());
+        for (size_t t = 0; t < wl.size();) {
+            size_t u = t;
+            while (u < wl.size() && wl[u] == wl[t]) ++u;
+            if ((u - t) & 1) fflip(wl[t]);
+            t = u;
+        }
+        const Step* S = step.data();
+        for (rank_t K = K0; (size_t)K < E; ++K) {
+            WORK(sweep_steps);
+            const rank_t x = S[K].pa;
+            if (x >= 0 && (fget(x) != fget(S[K].pb)) != fget(K)) {
+                WORK(apparent_reductions);
+                fflip(K);
+            }
+            for (uint32_t t = S[K].c2; t < S[K + 1].c2; ++t) {
+                if (!(fget(K) ^ fget(c2[t].ra) ^ fget(c2[t].rb))) continue;
+                WORK(sweep_tests);
+                const index_t C = tri_index(elo[K], ehi[K], c2[t].w);
+                const int32_t j = pivots.get(C);
+                if (j < 0) {
+                    wl.clear();
+                    for (rank_t r : ftouched)
+                        if (fget(r)) {
+                            wl.push_back(r);
+                            fbits[(size_t)r >> 6] &= ~((uint64_t)1 << (r & 63));
+                        }
+                    pK = K;
+                    pC = C;
+                    return true;
+                }
+                WORK(collisions);
+                for (uint32_t i = col_start[j]; i < col_start[j + 1]; ++i) fflip(col_ranks[i]);
+            }
+#ifndef NDEBUG
+            dbg_step_done(K);
+#endif
+        }
+        for (rank_t r : ftouched) fbits[(size_t)r >> 6] &= ~((uint64_t)1 << (r & 63));
+        return false;
+    }
+#ifndef NDEBUG
+    // A reduction column of dimension 1 with pivot (pK, pC), as m ranks: its coboundary is 0 on
+    // every triangle before the pivot and 1 on the pivot, which is critical (brute force over the
+    // triangles that contain one of the edges).
+    void dbg_check_cocycle(const rank_t* edges, size_t m, rank_t pK, index_t pC) const {
+        std::vector<uint8_t> f(E, 0);
+        for (size_t i = 0; i < m; ++i) {
+            assert(!f[edges[i]]);
+            f[edges[i]] = 1;
+        }
+        bool pivot_seen = false;
+        for (size_t i = 0; i < m; ++i)
+            for (int w = 0; w < n; ++w) {
+                int32_t tri[3] = {elo[edges[i]], ehi[edges[i]], w};
+                if (w == tri[0] || w == tri[1]) continue;
+                std::sort(tri, tri + 3);
+                const rank_t K = brute_key(tri, 3);
+                if (K == RINF) continue;
+                const index_t C = cns_of(tri, 3, B);
+                const int coefficient = f[rk(tri[0], tri[1])] ^ f[rk(tri[0], tri[2])] ^ f[rk(tri[1], tri[2])];
+                if (K == pK && C == pC) {
+                    assert(coefficient == 1 && brute_type(tri, 3) == CRITICAL);
+                    pivot_seen = true;
+                } else
+                    assert(!coefficient || key_less(pK, pC, K, C));
+            }
+        assert(pivot_seen);
+    }
+#endif
+
+    void reduce_dimension_1(Hash& pivots) {
+        out.str("persistence intervals in dim 1:\n");
+        const size_t ncols = crit_edges.size();
+        pivots.init(ncols);
+        std::vector<rank_t> col_ranks;        // reduction columns of the columns with a pivot
+        std::vector<uint32_t> col_start(1, 0);
+        std::vector<rank_t> wl;               // the working column, with multiplicity
+        RadixHeap heap;
+        auto hpush = [&](int id) {
+            if (id >= 0) heap.push({epool[id].hK, id, epool[id].hC});
+        };
+        for (size_t ci = ncols; ci-- > 0;) {
+            const rank_t R = crit_edges[ci];
+            WORK(columns);
+            assert(step[R].partner < 0 && !mst[R]);
+            const value_t birth = elen[R];
+            nepool = 0;
+            heap.clear();
+            wl.assign(1, R);
+            hpush(make_edge_stream(R, 0, -1));
+#ifndef NDEBUG
+            rank_t lastK = -1;
+            index_t lastC = -1;
+#endif
+            for (;;) {
+                bool found = false, swept = false;
+                rank_t pK = 0;
+                index_t pC = 0;
+                uint8_t ptype = 0;
+                if (sweep_after >= 0 && (long long)nepool >= sweep_after && !heap.empty() &&
+                    (!sweep_auto || (uint64_t)nepool * SWEEP_STEPS >= E - (size_t)heap.top().K)) {
+                    // The working column is large: follow it edge by edge instead. Every key in
+                    // the heap has rank at least that of the top, so the coboundary of the working
+                    // column is 0 on the triangles of the earlier steps: on the upper and critical
+                    // ones because the streams have passed them, and then on the lower ones as
+                    // well, since the first triangle with coefficient 1 is never lower.
+                    found = sweep_column(heap.top().K, wl, pivots, col_ranks, col_start, pK, pC);
+                    swept = true;
+                    ptype = CRITICAL;
+                    heap.clear();
+                } else
+                    while (!heap.empty()) {
+                        const int s0 = heap.pop();
+                        EdgeStream& h = epool[s0];
+                        pK = h.hK;
+                        pC = h.hC;
+                        ptype = h.ht;
+#ifndef NDEBUG
+                        assert(key_less(lastK, lastC, pK, pC));  // heads leave the heap in filtration order
+                        lastK = pK;
+                        lastC = pC;
+                        dbg_consume(s0, pK, pC, ptype);
+#endif
+                        int parity = 1;
+                        WORK(heads);
+                        edge_stream_next(h);
+#ifndef NDEBUG
+                        dbg_head(s0, h.hK, h.hC);
+#endif
+                        if (h.hK != RINF) hpush(s0);
+                        while (!heap.empty() && heap.top().K == pK && heap.top().C == pC) {
+                            const int s1 = heap.pop();
+                            parity ^= 1;
+                            WORK(heads);
+#ifndef NDEBUG
+                            dbg_consume(s1, pK, pC, ptype);
+#endif
+                            edge_stream_next(epool[s1]);
+#ifndef NDEBUG
+                            dbg_head(s1, epool[s1].hK, epool[s1].hC);
+#endif
+                            if (epool[s1].hK != RINF) hpush(s1);
+                        }
+                        if (parity) {
+                            found = true;
+                            break;
+                        }
+                    }
+                if (!found) {
+                    out.inf(birth);
+                    break;
+                }
+                if (!swept) {
+                    const int32_t j = pivots.get(pC);
+                    if (j >= 0) {
+                        WORK(collisions);
+                        for (uint32_t t = col_start[j]; t < col_start[j + 1]; ++t) {
+                            WORK(readds);
+                            hpush(make_edge_stream(col_ranks[t], pK, pC));
+                            wl.push_back(col_ranks[t]);
+                        }
+                        continue;
+                    }
+                    if (ptype == UPPER) {
+                        // reduction by an apparent cofacet: its apparent facet is the edge of the step
+                        WORK(apparent_reductions);
+                        hpush(make_edge_stream(pK, pK, pC));
+                        wl.push_back(pK);
+                        continue;
+                    }
+                    std::sort(wl.begin(), wl.end());
+                    size_t k = 0;
+                    for (size_t t = 0; t < wl.size();) {
+                        size_t u = t;
+                        while (u < wl.size() && wl[u] == wl[t]) ++u;
+                        if ((u - t) & 1) wl[k++] = wl[t];
+                        t = u;
+                    }
+                    wl.resize(k);
+                }
+                // critical: a new pivot
+                WORK(pairs);
+                const value_t death = elen[pK];
+                if (death > birth * out.ratio) out.bar(birth, death);
+                pivots.put(pC, (int32_t)col_start.size() - 1);
+                col_ranks.insert(col_ranks.end(), wl.begin(), wl.end());
+                col_start.push_back((uint32_t)col_ranks.size());
+#ifndef NDEBUG
+                dbg_check_cocycle(&col_ranks[col_start[col_start.size() - 2]], wl.size(), pK, pC);
+#endif
+                break;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Dimensions 2 and higher: lazy coboundary streams (upper and critical cofacets only)
+    // ------------------------------------------------------------------
+    // The cofacets rho + {w} of a simplex rho whose maximal edge has rank R: w is a common
+    // neighbour of the vertices of rho, and the key of the cofacet has the rank max(R, largest
+    // rank of an edge from w to rho). A new stream carries a lower bound for its head: R if the
+    // step of rho can hold cofacets above the floor of the stream, and otherwise the first rank
+    // above the floor among the edges at the vertices of rho. When the bound is reached, the
+    // common neighbours are found from the lists of the vertices. They are kept in increasing
+    // order, each with the largest rank of its edges to rho, and those whose cofacets lie above
+    // the floor are sorted by rank and then by w, which is the filtration order of the cofacets.
+    // A cofacet is classified when it becomes the head.
+    struct Stream {
+        int32_t v[MAXV];
+        int32_t q;
+        rank_t R;
+        rank_t sK;  // floor: only cofacets with key > (sK, sC)
+        index_t sC;
+        int32_t ap;          // rho is the apparent facet of rho + {ap}: only w > ap in its step (-1: none)
+        uint32_t sbeg, send;  // common neighbours (w << 32 | largest rank) in surv, by increasing w
+        uint32_t cur, cend;  // candidates (rank << 32 | w << 3 | i) in cands, where {v[i], w} is the
+                             // maximal edge of the cofacet if its rank is above R; cend < cur: not
+                             // found yet
+        rank_t hK;           // head: its key, or a lower bound if hC < 0 (RINF: none)
+        index_t hC;
+        int32_t hw;
+        uint8_t ht;
+    };
+    std::vector<Stream> pool;
+    size_t npool = 0;
+    std::vector<uint64_t> cands, surv;
+    size_t ncands = 0, nsurv = 0;  // the parts of cands and surv in use
+    // mmark[w] == (tag << 3 | i) << 32 | rank: w is a neighbour of the vertices of rho looked at so
+    // far, the largest rank of its edges to them is rank, and that edge goes to v[i]
+    std::vector<uint64_t> mmark;
+    uint32_t mtag = 1;
+
+    // The common neighbours of the vertices of rho. The lists are taken by increasing length.
+    // The neighbours of the first vertex are marked with a tag and the rank of the edge; the
+    // list of the i-th vertex raises the tag of the neighbours marked by all lists before it, and
+    // the rank to the largest so far. The last list, or the first one with a search in the last
+    // if few neighbours are left, gives the common neighbours in increasing order.
+    void materialize(Stream& s) {
+        WORK(materialized);
+        const int q = s.q;
+        assert(q >= 3);
+        int32_t u[MAXV], ui[MAXV];
+        for (int i = 0; i < q; ++i) {
+            int j = i;
+            for (; j > 0 && aoff[u[j - 1] + 1] - aoff[u[j - 1]] > aoff[s.v[i] + 1] - aoff[s.v[i]]; --j)
+                u[j] = u[j - 1], ui[j] = ui[j - 1];
+            u[j] = s.v[i], ui[j] = i;
+        }
+        if (mtag > (1u << 29) - 2 * MAXV) {
+            std::fill(mmark.begin(), mmark.end(), (uint64_t)0);
+            mtag = 1;
+        }
+        const uint32_t base = mtag;
+        mtag += q;
+        uint64_t* const mm = mmark.data();
+        {
+            const uint64_t head = ((uint64_t)base << 3 | (uint32_t)ui[0]) << 32;
+            for (const uint64_t *x = abegin(u[0]), *e = aend(u[0]); x < e; ++x) mm[*x >> 32] = head | (uint32_t)*x;
+        }
+        size_t left = aend(u[0]) - abegin(u[0]);
+        for (int i = 1; i < q - 1; ++i) {
+            left = 0;
+            const uint64_t raised = (uint64_t)(base + i) << 35, here = raised | (uint64_t)ui[i] << 32;
+            for (const uint64_t *x = abegin(u[i]), *e = aend(u[i]); x < e; ++x) {
+                const uint32_t w = (uint32_t)(*x >> 32);
+                const uint64_t m = mm[w];
+                if ((uint32_t)(m >> 35) != base + i - 1) continue;
+                const uint32_t r = (uint32_t)*x;
+                mm[w] = r > (uint32_t)m ? here | r : raised | (m & 0x7ffffffffull);
+                ++left;
+            }
+        }
+        WORK_ADD(merged, left);
+        // room for all that this list can yield
+        const size_t room = aend(u[0]) - abegin(u[0]);
+        if (surv.size() < nsurv + room) surv.resize(std::max(nsurv + room, 2 * surv.size()));
+        if (cands.size() < ncands + room) cands.resize(std::max(ncands + room, 2 * cands.size()));
+        uint64_t *sp = surv.data() + nsurv, *cp = cands.data() + ncands;
+        s.sbeg = (uint32_t)nsurv;
+        s.cur = (uint32_t)ncands;
+        const rank_t R = s.R;
+        const uint32_t want = base + q - 2;
+        const int last = u[q - 1];
+        auto emit = [&](uint32_t w, uint64_t m, rank_t rlast) {
+            rank_t K = (rank_t)(uint32_t)m;
+            uint32_t imax = (uint32_t)(m >> 32) & 7;
+            if (rlast > K) K = rlast, imax = (uint32_t)ui[q - 1];
+            *sp++ = (uint64_t)w << 32 | (uint32_t)K;
+            if (K < R) {
+                if (s.sK > R || (int32_t)w <= s.ap) return;
+                K = R, imax = 0;
+            } else if (K < s.sK)
+                return;
+            *cp++ = (uint64_t)(uint32_t)K << 32 | (uint64_t)w << 3 | imax;
+        };
+        if (left * 8 < (size_t)(aend(last) - abegin(last))) {
+            for (const uint64_t *x = abegin(u[0]), *e = aend(u[0]); x < e; ++x) {
+                const uint32_t w = (uint32_t)(*x >> 32);
+                const uint64_t m = mm[w];
+                if ((uint32_t)(m >> 35) != want) continue;
+                const rank_t r = rk(last, (int)w);
+                if (r != RINF) emit(w, m, r);
+            }
+        } else
+            for (const uint64_t *x = abegin(last), *e = aend(last); x < e; ++x) {
+                const uint32_t w = (uint32_t)(*x >> 32);
+                const uint64_t m = mm[w];
+                if ((uint32_t)(m >> 35) == want) emit(w, m, (rank_t)(uint32_t)*x);
+            }
+        nsurv = sp - surv.data();
+        ncands = cp - cands.data();
+        s.send = (uint32_t)nsurv;
+        s.cend = (uint32_t)ncands;
+        WORK_ADD(candidates, s.cend - s.cur);
+        if (s.cend - s.cur > 1) std::sort(cands.begin() + s.cur, cands.begin() + s.cend);
+    }
+
+    // The type of the cofacet tau = rho + {w} (sorted vertices) with key rank K; its maximal edge
+    // is that of rho if K == R, and {v[imax], w} otherwise. Let m be the smallest vertex of tau
+    // outside the maximal edge. tau is lower iff some vertex below m is an earlier neighbour of
+    // all vertices of tau; such a vertex is a common neighbour y of rho whose largest rank is
+    // below K, with {w, y} of rank below K. Otherwise tau is upper iff no vertex below m is an
+    // earlier neighbour of all vertices of tau except m.
+    CellType classify(const Stream& s, rank_t K, int w, int imax, const int32_t* tau) const {
+        const int q = s.q;
+        int eu, ev, m;
+        if (K == s.R) {
+            eu = elo[K], ev = ehi[K];
+            m = w;
+            for (int i = 0; i < q; ++i)
+                if (s.v[i] != eu && s.v[i] != ev) {
+                    m = std::min(m, s.v[i]);
+                    break;
+                }
+            // with ap an earlier neighbour of w, the cofacet has the child obtained by adding ap
+            if (s.ap >= 0 && rk(w, s.ap) < K) return LOWER;
+        } else {
+            eu = std::min(s.v[imax], w), ev = std::max(s.v[imax], w);
+            m = s.v[imax == 0 ? 1 : 0];
+        }
+        bool any = false;
+        for (const uint64_t *y = &surv[s.sbeg], *e = &surv[s.send]; y < e; ++y) {
+            const int x = (int)(*y >> 32);
+            if (x >= m) break;
+            if ((rank_t)(uint32_t)*y >= K) continue;
+            any = true;
+            if (rk(w, x) < K) return LOWER;
+        }
+        if (m == w) return any ? CRITICAL : UPPER;  // tau without m is rho
+        const int p = step[K].partner;
+        if (p == m) return UPPER;
+        WORK(classify_scans);
+        // the vertices of tau other than m; is some x with p <= x < m an earlier neighbour of all?
+        int32_t us[MAXV + 1];
+        int nu = 0;
+        us[nu++] = eu;
+        us[nu++] = ev;
+        bool pin = true;
+        for (int i = 0; i <= q; ++i)
+            if (tau[i] != eu && tau[i] != ev && tau[i] != m) {
+                us[nu++] = tau[i];
+                pin = pin && rk(tau[i], p) < K;
+            }
+        if (pin) return CRITICAL;
+        int best = 0;
+        for (int i = 1; i < nu; ++i)
+            if (aoff[us[i] + 1] - aoff[us[i]] < aoff[us[best] + 1] - aoff[us[best]]) best = i;
+        std::swap(us[0], us[best]);
+        const uint64_t* e = aend(us[0]);
+        for (const uint64_t* it = seek(abegin(us[0]), e, p + 1); it < e; ++it) {
+            const int x = (int)(*it >> 32);
+            if (x >= m) break;
+            if ((rank_t)(uint32_t)*it >= K) continue;
+            bool all = true;
+            for (int i = 1; i < nu && all; ++i) all = rk(us[i], x) < K;
+            if (all) return CRITICAL;
+        }
+        return UPPER;
+    }
+
+    // The head of s is a lower bound: classify the candidates with rank <= bound until an upper
+    // or critical cofacet above the floor is found, which becomes the head; otherwise the rank of
+    // the next candidate is the new lower bound.
+    void refine(Stream& s, rank_t bound) {
+        if (s.cend < s.cur) materialize(s);
+        const int q = s.q;
+        int32_t tau[MAXV];
+        while (s.cur < s.cend) {
+            const uint64_t x = cands[s.cur];
+            const rank_t K = (rank_t)(x >> 32);
+            if (K > bound) {
+                s.hK = K;
+                s.hC = -1;
+                return;
+            }
+            ++s.cur;
+            const int w = (int)((uint32_t)x >> 3);
+            const index_t C = cns_with(s.v, q, w, tau);
+            if (K == s.sK && C <= s.sC) continue;
+            const CellType t = classify(s, K, w, (int)(x & 7), tau);
+#ifndef NDEBUG
+            assert(brute_key(tau, q + 1) == K && brute_type(tau, q + 1) == t);
+#endif
+            if (t == LOWER) {
+                WORK(lower_skipped);
+                continue;
+            }
+            s.hK = K, s.hC = C, s.hw = w, s.ht = t;
+            return;
+        }
+        s.hK = RINF;
+    }
+    // the head of s has been used: the next candidate gives a lower bound
+    inline void consume(Stream& s) const {
+        s.hC = -1;
+        s.hK = s.cur < s.cend ? (rank_t)(cands[s.cur] >> 32) : RINF;
+    }
+    // first rank >= lb among the edges at v
+    inline rank_t next_rank(int v, rank_t lb) const {
+        const uint64_t* e = nl.data() + aoff[v + 1];
+        const uint64_t* it = std::lower_bound(nl.data() + aoff[v], e, (uint64_t)lb << 32);
+        return it < e ? (rank_t)(*it >> 32) : RINF;
+    }
+    // new stream for the coboundary of rho, restricted to keys > (sK, sC)
+    int make_stream(const int32_t* v, int q, rank_t R, rank_t sK, index_t sC, int ap = -1) {
+        WORK(streams);
+        if (npool == pool.size()) pool.emplace_back();
+        Stream& s = pool[npool++];
+        std::memcpy(s.v, v, sizeof(int32_t) * q);
+        s.q = q;
+        s.R = R;
+        s.sK = sK;
+        s.sC = sC;
+        s.ap = ap;
+        s.cur = 1, s.cend = 0;
+        if (sK <= R && step[R].partner >= 0) {
+            materialize(s);
+            consume(s);
+        } else {
+            const rank_t lb = std::max<rank_t>(sK, R + 1);
+            rank_t h = RINF;
+            for (int i = 0; i < q; ++i) h = std::min(h, next_rank(v[i], lb));
+            s.hK = h;
+            s.hC = -1;
+        }
+#ifndef NDEBUG
+        dbg_init((int)npool - 1, v, q, sK, sC);
+        dbg_head((int)npool - 1, s.hK, s.hC);
+#endif
+        if (s.hK == RINF) {
+            --npool;
+            return -1;
+        }
+        return (int)npool - 1;
+    }
+
+#ifndef NDEBUG
+    // A reduction column of dimension 2 with pivot (pK, pC), as m triangles: its coboundary is 0
+    // on every tetrahedron before the pivot and 1 on the pivot, which is critical.
+    void dbg_check_cocycle2(const int32_t* tris, size_t m, rank_t pK, index_t pC) const {
+        std::vector<index_t> f(m);
+        for (size_t i = 0; i < m; ++i) f[i] = cns_of(&tris[3 * i], 3, B);
+        std::sort(f.begin(), f.end());
+        assert(std::adjacent_find(f.begin(), f.end()) == f.end());
+        bool pivot_seen = false;
+        for (size_t i = 0; i < m; ++i)
+            for (int w = 0; w < n; ++w) {
+                int32_t tet[4] = {tris[3 * i], tris[3 * i + 1], tris[3 * i + 2], w};
+                if (w == tet[0] || w == tet[1] || w == tet[2]) continue;
+                std::sort(tet, tet + 4);
+                const rank_t K = brute_key(tet, 4);
+                if (K == RINF) continue;
+                const index_t C = cns_of(tet, 4, B);
+                int coefficient = 0;
+                for (int k = 0; k < 4; ++k) {
+                    int32_t tri[3];
+                    for (int i2 = 0, j2 = 0; i2 < 4; ++i2)
+                        if (i2 != k) tri[j2++] = tet[i2];
+                    coefficient ^= (int)std::binary_search(f.begin(), f.end(), cns_of(tri, 3, B));
+                }
+                if (K == pK && C == pC) {
+                    assert(coefficient == 1 && brute_type(tet, 4) == CRITICAL);
+                    pivot_seen = true;
+                } else
+                    assert(!coefficient || key_less(pK, pC, K, C));
+            }
+        assert(pivot_seen);
+    }
+#endif
+
+    void reduce_dimension(int dim, const std::vector<int32_t>& cv, const std::vector<rank_t>& cr,
+                          const std::vector<uint32_t>& cf, const Hash& cleared, Hash& pivots) {
+        {
+            char t[64];
+            snprintf(t, sizeof t, "persistence intervals in dim %d:\n", dim);
+            out.str(t);
+        }
+        const int q = dim + 1;
+        const size_t ncols = cr.size();
+        // reduction columns of the columns with a pivot: flattened simplices
+        std::vector<int32_t> v_verts;
+        std::vector<rank_t> v_rank;
+        std::vector<uint32_t> col_vstart(1, 0);  // stored column c: simplices [col_vstart[c], col_vstart[c+1])
+        pivots.init(ncols);
+        RadixHeap heap;
+        auto hpush = [&](int id) {
+            if (id >= 0) heap.push({pool[id].hK, id, pool[id].hC});
+        };
+        std::vector<std::pair<index_t, uint32_t>> vlist;  // (cns, position in vbuf)
+        std::vector<int32_t> vbuf;
+        std::vector<rank_t> vbufr;
+        for (size_t ci = ncols; ci-- > 0;) {
+            const int32_t* sv = &cv[ci * q];
+            const rank_t sr = cr[ci];
+            if (cleared.get(cns_of(sv, q, B)) >= 0) continue;
+            WORK(columns);
+#ifndef NDEBUG
+            assert(brute_type(sv, q) == CRITICAL && brute_key(sv, q) == sr);
+            rank_t lastK = -1;
+            index_t lastC = -1;
+            if (cf[ci] != NO_FIRST) {
+                // the first cofacet from the forward pass is the first entry of the coboundary
+                const std::vector<Expect> L = brute_coboundary(sv, q, 0, -1);
+                int32_t tau[MAXV];
+                assert(!L.empty() && L[0].K == sr && L[0].C == cns_with(sv, q, (int32_t)(cf[ci] >> 1), tau));
+                assert(L[0].t == ((cf[ci] & 1) ? CRITICAL : UPPER));
+            }
+#endif
+            if (cf[ci] != NO_FIRST && (cf[ci] & 1)) {
+                // The first cofacet is critical. If no column owns it, it is the pivot, and the
+                // reduction column is the simplex alone.
+                int32_t tau[MAXV];
+                const index_t C = cns_with(sv, q, (int32_t)(cf[ci] >> 1), tau);
+                if (pivots.get(C) < 0) {
+                    WORK(emergent);
+                    WORK(pairs);
+                    if (elen[sr] > elen[sr] * out.ratio) out.bar(elen[sr], elen[sr]);  // only with --ratio below 1
+                    pivots.put(C, (int32_t)col_vstart.size() - 1);
+                    v_verts.insert(v_verts.end(), sv, sv + q);
+                    v_rank.push_back(sr);
+                    col_vstart.push_back((uint32_t)v_rank.size());
+                    continue;
+                }
+            }
+            npool = 0;
+            ncands = nsurv = 0;
+            heap.clear();
+            vbuf.assign(sv, sv + q);
+            vbufr.assign(1, sr);
+            vlist.clear();
+            vlist.push_back({cns_of(sv, q, B), 0});
+            hpush(make_stream(sv, q, sr, 0, -1));
+            const value_t birth = elen[sr];
+            for (;;) {
+                // pop the minimal key with odd multiplicity
+                bool found = false;
+                rank_t pK = 0;
+                index_t pC = 0;
+                int32_t ptau[MAXV];
+                uint8_t ptype = 0;
+                while (!heap.empty()) {
+                    const int s0 = heap.pop();
+                    Stream& h = pool[s0];
+                    if (h.hC < 0) {
+                        // a lower bound: look only as far as the next stream requires
+                        refine(h, heap.empty() ? RINF - 1 : heap.top().K);
+#ifndef NDEBUG
+                        dbg_head(s0, h.hK, h.hC);
+#endif
+                        if (h.hK != RINF) hpush(s0);
+                        continue;
+                    }
+                    pK = h.hK;
+                    pC = h.hC;
+                    ptype = h.ht;
+                    cns_with(h.v, h.q, h.hw, ptau);
+#ifndef NDEBUG
+                    assert(key_less(lastK, lastC, pK, pC));  // exact heads leave the heap in filtration order
+                    lastK = pK;
+                    lastC = pC;
+                    dbg_consume(s0, pK, pC, ptype);
+#endif
+                    int parity = 1;
+                    WORK(heads);
+                    consume(h);
+#ifndef NDEBUG
+                    dbg_head(s0, h.hK, h.hC);
+#endif
+                    if (h.hK != RINF) hpush(s0);
+                    // the other streams with this head; a stream that has just been used can carry
+                    // a lower bound of the same rank, which is resolved first
+                    while (!heap.empty() && heap.top().K == pK && (heap.top().C < 0 || heap.top().C == pC)) {
+                        const int s1 = heap.pop();
+                        if (pool[s1].hC < 0) {
+                            refine(pool[s1], pK);
+#ifndef NDEBUG
+                            dbg_head(s1, pool[s1].hK, pool[s1].hC);
+#endif
+                            if (pool[s1].hK != RINF) hpush(s1);
+                            continue;
+                        }
+                        parity ^= 1;
+                        WORK(heads);
+#ifndef NDEBUG
+                        dbg_consume(s1, pK, pC, ptype);
+#endif
+                        consume(pool[s1]);
+#ifndef NDEBUG
+                        dbg_head(s1, pool[s1].hK, pool[s1].hC);
+#endif
+                        if (pool[s1].hK != RINF) hpush(s1);
+                    }
+                    if (parity) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    out.inf(birth);
+                    break;
+                }
+                const int32_t j = pivots.get(pC);
+                if (j >= 0) {
+                    WORK(collisions);
+                    // add the stored reduction column of j
+                    for (uint32_t t = col_vstart[j]; t < col_vstart[j + 1]; ++t) {
+                        const int32_t* xv = &v_verts[(size_t)t * q];
+                        WORK(readds);
+                        hpush(make_stream(xv, q, v_rank[t], pK, pC));
+                        vlist.push_back({cns_of(xv, q, B), (uint32_t)vbufr.size()});
+                        vbuf.insert(vbuf.end(), xv, xv + q);
+                        vbufr.push_back(v_rank[t]);
+                    }
+                    continue;
+                }
+                if (ptype == UPPER) {
+                    WORK(apparent_reductions);
+                    // reduction by an apparent cofacet: add the coboundary of the apparent facet,
+                    // which lacks the smallest vertex outside the maximal edge
+                    const int eu = elo[pK], ev = ehi[pK];
+                    int32_t rho[MAXV];
+                    int k = 0, mres = -1;
+                    for (int i = 0; i < q + 1; ++i) {
+                        if (mres < 0 && ptau[i] != eu && ptau[i] != ev) {
+                            mres = ptau[i];
+                            continue;
+                        }
+                        rho[k++] = ptau[i];
+                    }
+#ifndef NDEBUG
+                    assert(brute_key(rho, q) == pK && brute_type(ptau, q + 1) == UPPER);
+                    assert(brute_type(rho, q) == LOWER);
+#endif
+                    hpush(make_stream(rho, q, pK, pK, pC, mres));
+                    vlist.push_back({cns_of(rho, q, B), (uint32_t)vbufr.size()});
+                    vbuf.insert(vbuf.end(), rho, rho + q);
+                    vbufr.push_back(pK);
+                    continue;
+                }
+                // critical: a new pivot
+                WORK(pairs);
+                const value_t death = elen[pK];
+                if (death > birth * out.ratio) out.bar(birth, death);
+                const int32_t col = (int32_t)col_vstart.size() - 1;
+                pivots.put(pC, col);
+                // store the reduction column, cancelling pairs
+                std::sort(vlist.begin(), vlist.end());
+                for (size_t t = 0; t < vlist.size();) {
+                    size_t u = t;
+                    while (u < vlist.size() && vlist[u].first == vlist[t].first) ++u;
+                    if ((u - t) & 1) {
+                        const uint32_t p = vlist[t].second;
+                        v_verts.insert(v_verts.end(), &vbuf[(size_t)p * q], &vbuf[(size_t)p * q] + q);
+                        v_rank.push_back(vbufr[p]);
+                    }
+                    t = u;
+                }
+                col_vstart.push_back((uint32_t)v_rank.size());
+#ifndef NDEBUG
+                if (q == 3)
+                    dbg_check_cocycle2(&v_verts[(size_t)col_vstart[col] * 3],
+                                       (size_t)(col_vstart[col + 1] - col_vstart[col]), pK, pC);
+#endif
+                break;
+            }
+        }
+    }
+
+    void compute() {
+        forward();
+        PHASE("forward");
+        if (dim_max < 1) return;
+        build_coboundaries();
+        PHASE("coboundaries");
+#ifdef PHASE_TIMES
+        fprintf(stderr, "PHASE counts: edges %zu, columns of dimension 1 %zu, critical triangles %zu, entries %u\n", E,
+                crit_edges.size(), c2.size(), coboff[E]);
+#endif
+        Hash cleared, pivots;
+        reduce_dimension_1(pivots);
+        PHASE("reduce1");
+        if (dim_max < 2) return;
+        std::swap(cleared, pivots);
+        // the lists of dimension 1 are no longer needed
+        hvec<uint32_t>().swap(cob);
+        hvec<uint32_t>().swap(coboff);
+        mmark.assign(n, 0);
+        for (int dim = 2; dim <= dim_max; ++dim) {
+            reduce_dimension(dim, crit_v[dim], crit_r[dim], crit_f[dim], cleared, pivots);
+            std::swap(cleared, pivots);
+#ifdef PHASE_TIMES
+            fprintf(stderr, "PHASE reduce%d: columns %zu\n", dim, crit_r[dim].size());
+#endif
+            PHASE("reduce");
+        }
+    }
+};
+
+// ----------------------------------------------------------------------
+// Input
+// ----------------------------------------------------------------------
+// the whole input; T is char (with a 0 appended) or value_t
+template <class V> static bool read_all(const char* filename, V& buf) {
+    typedef typename V::value_type T;
+    FILE* in = filename ? fopen(filename, "rb") : stdin;
+    if (!in) return false;
+    const size_t pad = sizeof(T) == 1 ? 1 : 0;
+    long bytes = -1;
+    if (filename && fseek(in, 0, SEEK_END) == 0 && (bytes = ftell(in)) >= 0 && fseek(in, 0, SEEK_SET) == 0) {
+        const size_t m = (size_t)bytes / sizeof(T);
+        buf.resize(m + pad);
+        if (fread(buf.data(), sizeof(T), m, in) != m) return false;
+    } else {
+        std::vector<char> raw;
+        char chunk[1 << 16];
+        size_t got;
+        while ((got = fread(chunk, 1, sizeof chunk, in)) > 0) raw.insert(raw.end(), chunk, chunk + got);
+        const size_t m = raw.size() / sizeof(T);
+        buf.resize(m + pad);
+        std::memcpy((void*)buf.data(), raw.data(), m * sizeof(T));
+    }
+    if (pad) buf.back() = T();
+    if (filename) fclose(in);
+    return true;
+}
+static inline bool number_start(char c) { return (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.'; }
+
+enum Format { BINARY, LOWER_DISTANCE, SPARSE, POINT_CLOUD };
+
+// the edges up to the threshold from the lower triangle of a distance matrix, row by row
+static bool edges_from_lower(const value_t* D, size_t m, value_t& threshold, int& n, std::vector<RawEdge>& raw) {
+    n = (int)((1 + std::sqrt(1.0 + 8.0 * (double)m)) / 2 + 0.5);
+    if ((size_t)n * (n - 1) / 2 != m) {
+        fprintf(stderr, "input holds %zu values, which is not a lower triangular matrix\n", m);
+        return false;
+    }
+    if (threshold == std::numeric_limits<value_t>::max()) {
+        // enclosing radius: min over i of max over j of d(i, j)
+        std::vector<value_t> rmax(n, 0);
+        for (int j = 1; j < n; ++j) {
+            const value_t* r = D + (size_t)j * (j - 1) / 2;
+            value_t mj = 0;
+            for (int i = 0; i < j; ++i) {
+                mj = std::max(mj, r[i]);
+                rmax[i] = std::max(rmax[i], r[i]);
+            }
+            rmax[j] = std::max(rmax[j], mj);
+        }
+        threshold = n ? *std::min_element(rmax.begin(), rmax.end()) : 0;
+    }
+    for (int j = 1; j < n; ++j) {
+        const value_t* r = D + (size_t)j * (j - 1) / 2;
+        for (int i = 0; i < j; ++i)
+            if (r[i] <= threshold) raw.push_back({(uint32_t)i, (uint32_t)j, fkey(r[i])});
+    }
+    return true;
+}
+
+int main(int argc, char** argv) {
+    const char* filename = nullptr;
+    int dim_max = 1;
+    value_t threshold = std::numeric_limits<value_t>::max();
+    long long sweep = SWEEP_AFTER;
+    Format format = BINARY;
+    Engine en;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        const bool has = i + 1 < argc;
+        if (a == "--dim" && has) dim_max = atoi(argv[++i]);
+        else if (a == "--threshold" && has) threshold = (value_t)atof(argv[++i]);
+        else if (a == "--ratio" && has) out.ratio = (float)atof(argv[++i]);
+        else if (a == "--sweep" && has) {
+            const std::string o = argv[++i];
+            sweep = o == "never" ? -1 : atoll(o.c_str());
+            en.sweep_auto = false;
+        } else if (a == "--ties" && has) {
+            const std::string o = argv[++i];
+            if (o == "increasing") tie_order = 0;
+            else if (o == "decreasing") tie_order = 1;
+            else if (o == "random") tie_order = 2;
+            else if (o == "lexicographic") tie_order = 3;
+            else {
+                fprintf(stderr, "--ties takes increasing, decreasing, random or lexicographic\n");
+                return 1;
+            }
+        } else if (a == "--format" && has) {
+            const std::string f = argv[++i];
+            if (f == "binary") format = BINARY;
+            else if (f == "lower-distance") format = LOWER_DISTANCE;
+            else if (f == "sparse") format = SPARSE;
+            else if (f == "point-cloud") format = POINT_CLOUD;
+            else {
+                fprintf(stderr, "--format takes binary, lower-distance, sparse or point-cloud\n");
+                return 1;
+            }
+        } else if (a.size() > 2 && a[0] == '-' && a[1] == '-') {
+            fprintf(stderr, "unknown option %s\n", a.c_str());
+            return 1;
+        } else
+            filename = argv[i];
+    }
+    en.sweep_after = sweep;
+    std::vector<RawEdge> raw;
+    bool cns_sorted = false;
+    int n = 0;
+    if (format == BINARY) {
+        hvec<value_t> D;
+        if (!read_all(filename, D)) {
+            fprintf(stderr, "cannot read %s\n", filename ? filename : "the input");
+            return 1;
+        }
+        if (!edges_from_lower(D.data(), D.size(), threshold, n, raw)) return 1;
+        cns_sorted = true;
+    } else {
+        std::vector<char> buf;
+        if (!read_all(filename, buf)) {
+            fprintf(stderr, "cannot read %s\n", filename ? filename : "the input");
+            return 1;
+        }
+        if (format == LOWER_DISTANCE) {
+            std::vector<value_t> D;
+            for (char* s = buf.data(); *s;) {
+                if (!number_start(*s)) {
+                    ++s;
+                    continue;
+                }
+                char* e;
+                const value_t x = strtof(s, &e);
+                if (e == s) {
+                    ++s;
+                    continue;
+                }
+                D.push_back(x);
+                s = e;
+            }
+            if (!edges_from_lower(D.data(), D.size(), threshold, n, raw)) return 1;
+            cns_sorted = true;
+        } else if (format == SPARSE) {
+            // lines "i j length"; a pair given several times keeps its smallest length
+            for (char* s = buf.data(); *s;) {
+                char* line_end = s;
+                while (*line_end && *line_end != '\n') ++line_end;
+                char *e1, *e2, *e3;
+                const unsigned long long i = strtoull(s, &e1, 10);
+                if (e1 != s && e1 < line_end) {
+                    char* t = e1 + 1;
+                    const unsigned long long j = strtoull(t, &e2, 10);
+                    if (e2 != t && e2 < line_end) {
+                        t = e2 + 1;
+                        const value_t x = strtof(t, &e3);
+                        if (e3 != t) {
+                            if (i > 0x7ffffffeull || j > 0x7ffffffeull) {
+                                fprintf(stderr, "vertex number too large\n");
+                                return 1;
+                            }
+                            n = std::max(n, (int)std::max(i, j) + 1);
+                            if (i != j && x <= threshold)
+                                raw.push_back({(uint32_t)std::min(i, j), (uint32_t)std::max(i, j), fkey(x)});
+                        }
+                    }
+                }
+                s = *line_end ? line_end + 1 : line_end;
+            }
+        } else {
+            // points, one per line; Euclidean distances in single precision, as Ripser computes them
+            std::vector<value_t> P;
+            int d = 0;
+            for (char* s = buf.data(); *s;) {
+                char* line_end = s;
+                while (*line_end && *line_end != '\n') ++line_end;
+                int k = 0;
+                while (s < line_end) {
+                    if (!number_start(*s)) {
+                        ++s;
+                        continue;
+                    }
+                    char* e;
+                    const value_t x = strtof(s, &e);
+                    if (e == s) {
+                        ++s;
+                        continue;
+                    }
+                    P.push_back(x);
+                    ++k;
+                    s = e;
+                }
+                if (k) {
+                    if (!d) d = k;
+                    if (k != d) {
+                        fprintf(stderr, "the points have different numbers of coordinates\n");
+                        return 1;
+                    }
+                    ++n;
+                }
+                s = *line_end ? line_end + 1 : line_end;
+            }
+            std::vector<char>().swap(buf);
+            auto dist = [&](int i, int j) {
+                const value_t *x = &P[(size_t)i * d], *y = &P[(size_t)j * d];
+                value_t acc = 0;
+                for (int k = 0; k < d; ++k) acc = acc + (x[k] - y[k]) * (x[k] - y[k]);
+                return std::sqrt(acc);
+            };
+            if (threshold == std::numeric_limits<value_t>::max()) {
+                std::vector<value_t> rmax(n, 0);
+                for (int j = 1; j < n; ++j)
+                    for (int i = 0; i < j; ++i) {
+                        const value_t x = dist(i, j);
+                        rmax[i] = std::max(rmax[i], x);
+                        rmax[j] = std::max(rmax[j], x);
+                    }
+                threshold = n ? *std::min_element(rmax.begin(), rmax.end()) : 0;
+            }
+            // Pairs within the threshold. A distance in single precision is at least the
+            // difference in any one coordinate, so with cells a little wider than the threshold
+            // in up to three coordinates (those with the most cells), two points within the
+            // threshold lie in the same cell or in adjacent ones.
+            const double cell = (double)threshold * (1 + 1e-6) + 1e-300;
+            int gc[3] = {-1, -1, -1};
+            double gmin[3] = {0, 0, 0}, gw[3] = {1, 1, 1};
+            uint64_t gn[3] = {1, 1, 1};
+            for (int k = 0; k < d && n; ++k) {
+                value_t lo = P[k], hi = P[k];
+                for (int i = 1; i < n; ++i) lo = std::min(lo, P[(size_t)i * d + k]), hi = std::max(hi, P[(size_t)i * d + k]);
+                const double range = (double)hi - (double)lo;
+                if (!std::isfinite(range) || !(threshold >= 0) || !std::isfinite(cell)) continue;
+                const double w = std::max(cell, range / (double)(1 << 20));  // at most 2^20 cells
+                const uint64_t cells = (uint64_t)(range / w) + 1;
+                // keep the three coordinates with the most cells: replace the one with the fewest
+                int slot = 0;
+                for (int j = 1; j < 3; ++j)
+                    if (gn[j] < gn[slot]) slot = j;
+                if (cells > gn[slot]) gc[slot] = k, gn[slot] = cells, gmin[slot] = lo, gw[slot] = w;
+            }
+            auto coordinate = [&](int i, int j) -> uint64_t {
+                if (gc[j] < 0 || gn[j] == 1) return 0;
+                const double c = std::floor(((double)P[(size_t)i * d + gc[j]] - gmin[j]) / gw[j]);
+                return c < 0 ? 0 : c >= (double)gn[j] ? gn[j] - 1 : (uint64_t)c;
+            };
+            // points by cell
+            std::vector<std::pair<uint64_t, int32_t>> order(n);
+            for (int i = 0; i < n; ++i)
+                order[i] = {(coordinate(i, 0) * gn[1] + coordinate(i, 1)) * gn[2] + coordinate(i, 2), i};
+            std::sort(order.begin(), order.end());
+            std::vector<uint64_t> keys;
+            std::vector<int32_t> start;
+            for (int s = 0; s < n; ++s)
+                if (!s || order[s].first != order[s - 1].first) keys.push_back(order[s].first), start.push_back(s);
+            start.push_back(n);
+            auto pairs = [&](int s0, int s1, int t0, int t1) {
+                for (int s = s0; s < s1; ++s) {
+                    const int i = order[s].second;
+                    for (int t = (s0 == t0 ? s + 1 : t0); t < t1; ++t) {
+                        const int j = order[t].second;
+                        const value_t x = dist(i, j);
+                        if (x <= threshold) raw.push_back({(uint32_t)std::min(i, j), (uint32_t)std::max(i, j), fkey(x)});
+                    }
+                }
+            };
+            for (size_t c = 0; c < keys.size(); ++c) {
+                const uint64_t c2 = keys[c] % gn[2], c1 = keys[c] / gn[2] % gn[1], c0 = keys[c] / gn[2] / gn[1];
+                pairs(start[c], start[c + 1], start[c], start[c + 1]);
+                // the adjacent cells that come later
+                for (int d0 = 0; d0 <= 1; ++d0)
+                    for (int d1 = (d0 ? -1 : 0); d1 <= 1; ++d1)
+                        for (int d2 = (d0 || d1 ? -1 : 1); d2 <= 1; ++d2) {
+                            if (c0 + d0 >= gn[0] || (d1 < 0 && !c1) || c1 + d1 >= gn[1] || (d2 < 0 && !c2) || c2 + d2 >= gn[2]) continue;
+                            const uint64_t key = ((c0 + d0) * gn[1] + (c1 + d1)) * gn[2] + (c2 + d2);
+                            const size_t o = std::lower_bound(keys.begin() + c + 1, keys.end(), key) - keys.begin();
+                            if (o < keys.size() && keys[o] == key) pairs(start[c], start[c + 1], start[o], start[o + 1]);
+                        }
+            }
+        }
+    }
+    PHASE("input");
+    en.n = n;
+    en.dim_max = std::max(0, std::min(dim_max, n - 2));
+    en.threshold = threshold;
+    if (en.dim_max + 2 > MAXV) {
+        fprintf(stderr, "dimension too large\n");
+        return 1;
+    }
+    if (raw.size() >= ((size_t)1 << 30) || n >= (1 << 29)) {
+        fprintf(stderr, "at most 2^30 edges and 2^29 points are supported\n");
+        return 1;
+    }
+    if (!en.B.init(n, en.dim_max + 2)) {
+        fprintf(stderr, "too many simplices: binomial(%d, %d) overflows a 64-bit index\n", n, en.dim_max + 2);
+        return 1;
+    }
+    en.set_edges(raw, cns_sorted);
+    {
+        char t[160];
+        if (format == SPARSE && threshold == std::numeric_limits<value_t>::max())
+            snprintf(t, sizeof t, "sparse distance matrix with %d points and %zu edges\n", n, en.E);
+        else
+            snprintf(t, sizeof t, "sparse distance matrix with %d points and %zu edges, using threshold at %.10g\n", n, en.E,
+                     (double)threshold);
+        out.str(t);
+    }
+    PHASE("edges");
+    en.compute();
+}
