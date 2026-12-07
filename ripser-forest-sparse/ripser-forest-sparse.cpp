@@ -64,6 +64,9 @@
 #include <utility>
 #include <vector>
 #include <sys/mman.h>
+#if defined(__SSE2__) && !defined(NO_SIMD)
+#include <emmintrin.h>
+#endif
 
 // Allocator for large arrays: 2 MiB alignment and transparent huge pages (madvise).
 template <class T> struct HugeAlloc {
@@ -101,6 +104,25 @@ static const rank_t RINF = std::numeric_limits<int32_t>::max();
 static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #ifndef RADIX_BITS
 #define RADIX_BITS 8
+#endif
+// number of nearest neighbours of a vertex among which a neighbour of a cofacet is looked for
+// before the rows of the rank matrix are scanned
+#ifndef WITNESS_CAP
+#define WITNESS_CAP 32
+#endif
+// part of the edges that a run up to dimension 1 without a threshold takes at first
+#ifndef HORIZON
+#define HORIZON 0.125
+#endif
+// a point cloud without a threshold is turned into its distance matrix up to this number of points
+#ifndef MATRIX_POINTS
+#define MATRIX_POINTS 16384
+#endif
+#ifndef WALK_MIN
+#define WALK_MIN 64
+#endif
+#ifndef WALK_FIRST
+#define WALK_FIRST 4
 #endif
 // Order of edges of equal length (option --ties): 0 by increasing CNS index (the default), 1 by
 // decreasing CNS index, 2 pseudo-randomly, by a hash of the edge and then by increasing CNS
@@ -289,15 +311,26 @@ struct Engine {
     std::vector<std::vector<uint32_t>> crit_f;  // first cofacets
     long long sweep_after = SWEEP_AFTER;
     bool sweep_auto = true;
+    int components = 0;      // of the graph
+    size_t essential1 = 0;   // columns of dimension 1 without a pivot
+    bool attempt = false;    // a run on the shortest edges: it ends at the first such column
     // Bit rows. If the graph has at least one edge for every 128 pairs of points, that is, one
     // neighbour per word of a row of n bits on average, the graph of the earlier edges is also
     // kept as a matrix of bits (n * n / 8 bytes, which is then no more than the lists by rank).
     // Row v of G holds the first gcount[v] entries of the list of v by rank; glo[v]..ghi[v] are
     // the words that have ever been nonzero.
+    // Rank matrix. If at least one pair of points in eight is an edge, runs above dimension 1
+    // also keep the ranks of all pairs in a matrix (4 * n * n bytes, which is then no more than
+    // the two lists; RINF where there is no edge), and the coboundary streams walk the lists by
+    // rank and look the other ranks up.
+    int rank_matrix = 0;  // --rank-matrix: 0 by the rule above, 1 always, -1 never
+    hvec<rank_t> rmat;
+    inline const rank_t* rrow(int v) const { return rmat.data() + (size_t)v * n; }
     int bit_rows = 0;  // --bit-rows: 0 by the rule above, 1 always, -1 never
-    bool bits = false;
+    bool bits = false, use_matrix = false;
     int W = 0;         // words of a row
     std::vector<uint64_t> G;
+    hvec<uint32_t> epos;  // with bit rows: where the edge of rank r stands in nl, for its smaller and its larger vertex
     std::vector<uint32_t> gcount;
     std::vector<int32_t> glo, ghi;
 
@@ -317,6 +350,7 @@ struct Engine {
     }
     // rank of the edge {u, w}, looked up in the list of u; RINF if there is none
     inline rank_t rk(int u, int w) const {
+        if (!rmat.empty()) return rmat[(size_t)u * n + w];
         const uint64_t* e = aend(u);
         const uint64_t* it = seek(abegin(u), e, w);
         return it < e && (int)(*it >> 32) == w ? (rank_t)(uint32_t)*it : RINF;
@@ -498,17 +532,23 @@ struct Engine {
         std::vector<RawEdge>().swap(tmp);
         // lists: filled in order of rank, then sorted by neighbour
         for (int v = 0; v < n; ++v) aoff[v + 2] += aoff[v + 1];
+        bits = bit_rows > 0 || (bit_rows == 0 && (uint64_t)128 * E >= (uint64_t)n * n);
+        // The streams of dimension 1 with bit rows and those above dimension 1 look up ranks: in
+        // the rank matrix, or else in the lists by neighbour.
+        use_matrix = (dim_max >= 2 || bits) && (rank_matrix > 0 || (rank_matrix == 0 && (uint64_t)8 * E >= (uint64_t)n * n));
 #ifdef NDEBUG
-        const bool lists = dim_max >= 2;  // the lists by neighbour serve the streams above dimension 1
+        const bool lists = (dim_max >= 2 || bits) && !use_matrix;
 #else
         const bool lists = true;
 #endif
         if (lists) adj.resize(2 * E + 8);
         nl.resize(2 * E + 8);
+        if (bits) epos.resize(2 * E);
         for (size_t r = 0; r < E; ++r) {
             const uint32_t qa = aoff[elo[r] + 1]++, qb = aoff[ehi[r] + 1]++;
             nl[qa] = (uint64_t)r << 32 | (uint32_t)ehi[r];
             nl[qb] = (uint64_t)r << 32 | (uint32_t)elo[r];
+            if (bits) epos[2 * r] = qa, epos[2 * r + 1] = qb;
         }
         aoff.pop_back();  // aoff[v + 1] is now the end of the list of v
         if (lists) {
@@ -738,7 +778,7 @@ struct Engine {
             while (uf[x] != x) x = uf[x] = uf[uf[x]];
             return x;
         };
-        int components = n;
+        components = n;
         out.str("persistence intervals in dim 0:\n");
         for (size_t r = 0; r < E && components > 1; ++r) {
             const int fa = find(elo[r]), fb = find(ehi[r]);
@@ -760,7 +800,6 @@ struct Engine {
         found_r.assign(D + 2, {});
         found_f.assign(D + 2, {});
         step.resize(E + 1);
-        bits = bit_rows > 0 || (bit_rows == 0 && (uint64_t)128 * E >= (uint64_t)n * n);
         if (bits) forward_bits();
         else forward_lists();
         PHASE("steps");
@@ -778,31 +817,13 @@ struct Engine {
             i = j;
         }
         std::vector<Found2>().swap(found2);
-        if (bits) {
-            // The ranks of the edges from the vertices of every edge to its partner and to the
-            // third vertices of its critical triangles, vertex by vertex: the ranks at a vertex are
-            // spread out over the points, and looked up for the edges at it.
-            std::vector<rank_t> at(n, 0);
-            for (int a = 0; a < n; ++a) {
-                const uint64_t* la = nl.data() + aoff[a];
-                const uint32_t deg = aoff[a + 1] - aoff[a];
-                for (uint32_t k = 0; k < deg; ++k) at[(uint32_t)la[k]] = (rank_t)(la[k] >> 32);
-                for (uint32_t k = 0; k < deg; ++k) {
-                    if (k + 8 < deg) __builtin_prefetch(&step[la[k + 8] >> 32]);
-                    const rank_t r = (rank_t)(la[k] >> 32);
-                    const bool lo = a < (int)(uint32_t)la[k];
-                    Step& st = step[r];
-                    if (st.partner >= 0) (lo ? st.pa : st.pb) = at[st.partner];
-                    for (uint32_t t = st.c2; t < step[r + 1].c2; ++t) (lo ? c2[t].ra : c2[t].rb) = at[c2[t].w];
-                }
-            }
-            PHASE("ranks");
-        }
         finish_forward();
     }
 
     // The forward pass with bit rows, edge by edge in order of rank: the rows of the two vertices
-    // of an edge then hold the earlier edges, and their common bits are the lune.
+    // of an edge then hold the earlier edges, and their common bits are the lune. A run up to
+    // dimension 1 only asks for the partner, the first common bit: its dimension 1 is reduced
+    // without the critical triangles (see reduce_dimension and sweep1_column).
     void forward_bits() {
         W = (n + 63) / 64;
         G.assign((size_t)n * W, 0);
@@ -821,19 +842,28 @@ struct Engine {
             const uint64_t *Ga = &G[(size_t)a * W], *Gb = &G[(size_t)b * W];
             const int wl = D > 2 ? 0 : std::max(glo[a], glo[b]), wh = D > 2 ? W - 1 : std::min(ghi[a], ghi[b]);
             int p = -1, cl = W, ch = -1;
-            for (int t = wl; t <= wh; ++t) {
-                const uint64_t v = Ga[t] & Gb[t];
-                Lw[t] = v;
-                if (v) {
-                    if (p < 0) p = t * 64 + ctz64(v);
-                    if (cl > t) cl = t;
-                    ch = t;
+            if (dim_max < 2) {
+                // only the partner is asked for
+                for (int t = wl; t <= wh; ++t)
+                    if (const uint64_t v = Ga[t] & Gb[t]) {
+                        p = t * 64 + ctz64(v);
+                        break;
+                    }
+            } else
+                for (int t = wl; t <= wh; ++t) {
+                    const uint64_t v = Ga[t] & Gb[t];
+                    Lw[t] = v;
+                    if (v) {
+                        if (p < 0) p = t * 64 + ctz64(v);
+                        if (cl > t) cl = t;
+                        ch = t;
+                    }
                 }
-            }
             Step& st = step[r];
             st.partner = p;
             st.pa = st.pb = p < 0 ? -1 : 0;
-            if (p >= 0 && D > 2) {
+            if (dim_max < 2) {
+            } else if (p >= 0 && D > 2) {
                 cur = (rank_t)r;
                 cur_lo = a;
                 cur_hi = b;
@@ -1031,7 +1061,7 @@ struct Engine {
         std::vector<rank_t>().swap(lrows);
         std::vector<rank_t>().swap(stamp);
         std::vector<uint64_t>().swap(rows);
-        if (dim_max < 2) hvec<uint64_t>().swap(nl);  // the lists serve the streams above dimension 1
+        if (dim_max < 2 && !bits && !attempt) hvec<uint64_t>().swap(nl);  // the lists serve the streams of the other kind
     }
 
     // the coboundaries of the edges without their lower triangles and without the triangles of
@@ -1445,6 +1475,8 @@ struct Engine {
                     }
                 if (!found) {
                     out.inf(birth);
+                    ++essential1;
+                    if (attempt) return;
                     break;
                 }
                 if (!swept) {
@@ -1512,7 +1544,9 @@ struct Engine {
         uint32_t sbeg, send;  // common neighbours (w << 32 | largest rank) in surv, by increasing w
         uint32_t cur, cend;  // candidates (rank << 32 | w << 3 | i) in cands, where {v[i], w} is the
                              // maximal edge of the cofacet if its rank is above R; cend < cur: not
-                             // found yet
+                             // found yet. With the rank matrix: the candidates w of the own step.
+        uint32_t pos[MAXV];  // with the rank matrix: where the walk of the list of v[i] has got to
+        uint32_t budget;     // and the number of list entries that a walk passes at least
         rank_t hK;           // head: its key, or a lower bound if hC < 0 (RINF: none)
         index_t hC;
         int32_t hw;
@@ -1535,7 +1569,6 @@ struct Engine {
     void materialize(Stream& s) {
         WORK(materialized);
         const int q = s.q;
-        assert(q >= 3);
         int32_t u[MAXV], ui[MAXV];
         for (int i = 0; i < q; ++i) {
             int j = i;
@@ -1675,10 +1708,189 @@ struct Engine {
         return UPPER;
     }
 
+    // ---- with the rank matrix ----
+    // The vertices y in [lo, hi) with rows[j][y] < K for all j < k, in increasing order: f(y) is
+    // called for each, and the scan stops when it returns true.
+    template <class F> inline void scan_rows(const rank_t* const* rows, int k, int lo, int hi, rank_t K, F&& f) const {
+#if defined(__SSE2__) && !defined(NO_SIMD)
+        const __m128i kv = _mm_set1_epi32(K);
+        for (int y = lo; y < hi; y += 4) {
+            __m128i m = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(rows[0] + y)), kv);
+            for (int j = 1; j < k; ++j)
+                m = _mm_and_si128(m, _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(rows[j] + y)), kv));
+            int mask = _mm_movemask_ps(_mm_castsi128_ps(m));
+            if (y + 4 > hi) mask &= (1 << (hi - y)) - 1;
+            for (; mask; mask &= mask - 1)
+                if (f(y + __builtin_ctz(mask))) return;
+        }
+#else
+        for (int y = lo; y < hi; ++y) {
+            bool all = true;
+            for (int j = 0; j < k && all; ++j) all = rows[j][y] < K;
+            if (all && f(y)) return;
+        }
+#endif
+    }
+    // The cofacets of rho in its own step: the vertices w that are joined to all vertices of rho
+    // by edges earlier than R, in increasing order, at [sbeg, cend) in cands. Those above ap are
+    // the candidates.
+    void own_step(Stream& s) {
+        const rank_t* rows[MAXV];
+        for (int i = 0; i < s.q; ++i) rows[i] = rrow(s.v[i]);
+        if (cands.size() < ncands + (size_t)n) cands.resize(std::max(ncands + (size_t)n, 2 * cands.size()));
+        uint64_t* cp = cands.data() + ncands;
+        s.sbeg = s.cur = (uint32_t)ncands;
+        const int ap = s.ap;
+        scan_rows(rows, s.q, 0, n, s.R, [&](int w) {
+            *cp++ = (uint64_t)w;
+            s.cur += w <= ap;
+            return false;
+        });
+        ncands = cp - cands.data();
+        s.cend = (uint32_t)ncands;
+        WORK_ADD(candidates, s.cend - s.cur);
+    }
+    // The type of the cofacet rho + {w} in the step of rho, which has the rank K = R. A vertex
+    // that is joined to all its vertices by earlier edges is one of the vertices found by
+    // own_step and an earlier neighbour of w.
+    CellType classify_own(const Stream& s, int w, const int32_t* tau) const {
+        const rank_t K = s.R;
+        const int eu = elo[K], ev = ehi[K];
+        int mr = -1;  // the smallest vertex of rho outside its maximal edge (none if rho is an edge)
+        for (int i = 0; i < s.q && mr < 0; ++i)
+            if (s.v[i] != eu && s.v[i] != ev) mr = s.v[i];
+        if (mr < 0) mr = std::numeric_limits<int>::max();
+        const int m = std::min(mr, w);
+        const rank_t* rw = rrow(w);
+        bool any = false;
+        for (uint32_t i = s.sbeg; i < s.cend && (int)cands[i] < m; ++i) {
+            any = true;
+            if (rw[cands[i]] < K) return LOWER;
+        }
+        if (m == w) return any ? CRITICAL : UPPER;  // without m it is rho
+        return classify_matrix(tau, s.q + 1, K, eu, ev);
+    }
+    // the rank at which the walk of the lists goes on (RINF: nowhere)
+    inline rank_t next_walk(const Stream& s, int* which = nullptr) const {
+        rank_t K = RINF;
+        for (int i = 0; i < s.q; ++i)
+            if (s.pos[i] < aoff[s.v[i] + 1]) {
+                const rank_t r = (rank_t)(nl[s.pos[i]] >> 32);
+                if (r < K) {
+                    K = r;
+                    if (which) *which = i;
+                }
+            }
+        return K;
+    }
+    // The type of the cofacet tau (k sorted vertices) with maximal edge {eu, ev} of rank K. Let m
+    // be the smallest vertex of tau outside the maximal edge, and p the partner of that edge, which
+    // is at most m. tau is lower iff some vertex below m is joined to all vertices of tau by edges
+    // earlier than K, and otherwise upper iff no vertex below m is joined so to all vertices of tau
+    // except m.
+    CellType classify_matrix(const int32_t* tau, int k, rank_t K, int eu, int ev) const {
+        const rank_t* rows[MAXV];
+        int nrows = 0, m = -1;
+        const int p = step[K].partner;
+        bool pin = true;  // p is joined to all vertices of tau except m
+        rows[nrows++] = rrow(eu);
+        rows[nrows++] = rrow(ev);
+        for (int i = 0; i < k; ++i) {
+            if (tau[i] == eu || tau[i] == ev) continue;
+            if (m < 0) {
+                m = tau[i];
+                continue;
+            }
+            rows[nrows++] = rrow(tau[i]);
+            pin = pin && rows[nrows - 1][p] < K;
+        }
+        if (p == m) return UPPER;
+        const rank_t* rm = rrow(m);
+        if (pin && rm[p] < K) return LOWER;
+        // the earlier neighbours of m from the nearest on, for a while: one that is joined to the
+        // other vertices as well tends to come early
+        {
+            const uint64_t* it = nl.data() + aoff[m];
+            const uint64_t* const e = nl.data() + aoff[m + 1];
+            int left = WITNESS_CAP;
+            for (; it < e && (rank_t)(*it >> 32) < K && left; ++it, --left) {
+                const int y = (int)(uint32_t)*it;
+                if (y <= p || y >= m) continue;
+                bool all = true;
+                for (int j = 0; j < nrows && all; ++j) all = rows[j][y] < K;
+                if (all) return LOWER;
+            }
+            if (left && pin) return CRITICAL;  // all earlier neighbours of m have been seen
+        }
+        WORK(classify_scans);
+        bool sibling = pin, child = false;
+        scan_rows(rows, nrows, p + 1, m, K, [&](int y) {
+            sibling = true;
+            return child = rm[y] < K;
+        });
+        return child ? LOWER : sibling ? CRITICAL : UPPER;
+    }
+    // refine() with the rank matrix: first the candidates of the own step, then the lists by rank
+    // A walk goes on beyond the bound until it has passed a number of list entries (WALK_MIN; for a
+    // stream from a stored reduction column WALK_FIRST at first, and twice as many each time), so
+    // that a stream does not return to the heap after every few entries. A head found beyond the
+    // bound is exact.
+    void refine_matrix(Stream& s, rank_t bound) {
+        const int q = s.q;
+        int32_t tau[MAXV];
+        uint32_t left = s.budget;
+        s.budget = std::min<uint32_t>(2 * s.budget, WALK_MIN);
+        for (;;) {
+            rank_t K;
+            int w, imax = -1;
+            if (s.cur < s.cend) {
+                K = s.R;
+                if (K > bound) break;
+                w = (int)cands[s.cur++];
+            } else {
+                K = next_walk(s, &imax);
+                if (K == RINF) {
+                    s.hK = RINF;
+                    return;
+                }
+                if (K > bound && !left) break;
+                left -= left != 0;
+                w = (int)(uint32_t)nl[s.pos[imax]++];
+                // a cofacet with this maximal edge iff the other edges from w to rho are earlier
+                bool cofacet = true;
+                const rank_t* rw = rrow(w);
+                for (int j = 0; j < q && cofacet; ++j) cofacet = j == imax || rw[s.v[j]] < K;
+                if (!cofacet) continue;
+            }
+            with_vertex(s.v, q, w, tau);
+            const int eu = imax < 0 ? elo[K] : std::min(s.v[imax], w), ev = imax < 0 ? ehi[K] : std::max(s.v[imax], w);
+            const index_t C = imax < 0 ? res_index(tau, q + 1, eu, ev) : res_index(s.v, q, s.v[imax], -1);
+            if (K == s.sK && C <= s.sC) continue;
+            // in the own step: with ap an earlier neighbour of w, the cofacet has the child obtained by adding ap
+            const CellType t = imax < 0 ? classify_own(s, w, tau) : classify_matrix(tau, q + 1, K, eu, ev);
+#ifndef NDEBUG
+            assert(brute_key(tau, q + 1) == K && brute_type(tau, q + 1) == t);
+#endif
+            if (t == LOWER) {
+                WORK(lower_skipped);
+                continue;
+            }
+            s.hK = K, s.hC = C, s.hw = w, s.ht = t;
+            return;
+        }
+        // the next candidate lies beyond the bound: its rank is a lower bound
+        s.hK = s.cur < s.cend ? s.R : next_walk(s);
+        s.hC = -1;
+    }
+
     // The head of s is a lower bound: classify the candidates with rank <= bound until an upper
     // or critical cofacet above the floor is found, which becomes the head; otherwise the rank of
     // the next candidate is the new lower bound.
     void refine(Stream& s, rank_t bound) {
+        if (!rmat.empty()) {
+            refine_matrix(s, bound);
+            return;
+        }
         if (s.cend < s.cur) materialize(s);
         const int q = s.q;
         int32_t tau[MAXV];
@@ -1711,7 +1923,8 @@ struct Engine {
     // the head of s has been used: the next candidate gives a lower bound
     inline void consume(Stream& s) const {
         s.hC = -1;
-        s.hK = s.cur < s.cend ? (rank_t)(cands[s.cur] >> 32) : RINF;
+        if (!rmat.empty()) s.hK = s.cur < s.cend ? s.R : next_walk(s);
+        else s.hK = s.cur < s.cend ? (rank_t)(cands[s.cur] >> 32) : RINF;
     }
     // first rank >= lb among the edges at v
     inline rank_t next_rank(int v, rank_t lb) const {
@@ -1731,7 +1944,15 @@ struct Engine {
         s.sC = sC;
         s.ap = ap;
         s.cur = 1, s.cend = 0;
-        if (sK <= R && step[R].partner >= 0) {
+        if (!rmat.empty()) {
+            s.cur = s.cend = 0;
+            s.budget = sK > R ? WALK_FIRST : WALK_MIN;
+            if (sK <= R && step[R].partner >= 0) own_step(s);
+            const uint64_t lb = (uint64_t)std::max<rank_t>(sK, R + 1) << 32;
+            for (int i = 0; i < q; ++i)
+                s.pos[i] = (uint32_t)(std::lower_bound(nl.data() + aoff[v[i]], nl.data() + aoff[v[i] + 1], lb) - nl.data());
+            consume(s);
+        } else if (sK <= R && step[R].partner >= 0) {
             materialize(s);
             consume(s);
         } else {
@@ -1750,6 +1971,569 @@ struct Engine {
             return -1;
         }
         return (int)npool - 1;
+    }
+
+    // the working column of a column above dimension 1: simplices with their keys, with multiplicity
+    struct Entry {
+        rank_t r;
+        uint32_t at;  // position in the list of the vertices
+        index_t c;
+        bool operator<(const Entry& o) const { return r < o.r || (r == o.r && c < o.c); }
+    };
+
+    // ------------------------------------------------------------------
+    // Dimension 2 with bit rows: following a working column edge by edge
+    // ------------------------------------------------------------------
+    // As in ripser-forest. The working column f of a column of dimension 2 is a set of triangles.
+    // Suppose that its coboundary is 0 on the tetrahedra of all steps before that of the edge
+    // e = {a, b} of rank K. The tetrahedra of the step of e are e + {w, x} for the pairs w < x of
+    // lune vertices that are joined by an earlier edge, in increasing order of x and then of w.
+    // Those with the same x are the children of the triangle e + {x}; write low(x) for the set of
+    // these w. The coefficient of e + {w, x} in the coboundary of f is
+    // c(w, x) = f(awx) + f(bwx) + f(abw) + f(abx). For each x with low(x) not empty, in increasing
+    // order:
+    // 1. The first child e + {min low(x), x} is the apparent cofacet of e + {x}. If its coefficient
+    //    is 1, the reduction by this apparent cofacet adds e + {x} to f. This changes the
+    //    coefficients of all children of e + {x} and of no tetrahedron before them.
+    // 2. If w and w' in low(x) are joined by an earlier edge, then c(w, x) = c(w', x). So the first
+    //    w with c(w, x) = 1 has no neighbour below it in low(x), and it is not min low(x): the
+    //    tetrahedron e + {w, x} is critical. It is the pivot of the column unless another column
+    //    owns it; then the reduction column of that column is added to f, and the search goes on
+    //    behind w.
+    // The children of e + {x} all have coefficient 0 unless f has a triangle at the edge {a, x} or
+    // {b, x} or at e. So a step with no triangle of f at a or b changes nothing, and in the other
+    // steps only these x are looked at.
+    //
+    // f is kept as one row of bits for every edge with a triangle of f: bit w of the row of {u, v}
+    // says whether {u, v, w} is in f, so every triangle has a bit in three rows. The coefficients of
+    // the children of e + {x} are then the bits of
+    //     (row of {a, x} ^ row of {b, x} ^ row of e ^ f(abx)) & G[a] & G[b] & G[x]
+    // below x, with f(abx) extended to a whole word. The rows of G are brought to the step in work
+    // from the lists by rank: row v holds the first gcount[v] entries of the list of v.
+    inline const uint64_t* graph_row(int v, uint32_t cnt) {
+        uint64_t* row = &G[(size_t)v * W];
+        uint32_t c = gcount[v];
+        if (c == cnt) return row;
+        const uint64_t* list = nl.data() + aoff[v];
+        if (c < cnt) {
+            int lo = glo[v], hi = ghi[v];
+            for (; c < cnt; ++c) {
+                const int w = (int)(uint32_t)list[c];
+                row[w >> 6] |= (uint64_t)1 << (w & 63);
+                lo = std::min(lo, w >> 6);
+                hi = std::max(hi, w >> 6);
+            }
+            glo[v] = lo;
+            ghi[v] = hi;
+        } else
+            while (c > cnt) {
+                const int w = (int)(uint32_t)list[--c];
+                row[w >> 6] &= ~((uint64_t)1 << (w & 63));
+            }
+        gcount[v] = cnt;
+        return row;
+    }
+    // row v of G holds the first cnt neighbours in the list of v, and w is the next one: add it
+    inline void graph_row_next(int v, int w, uint32_t cnt) {
+        if (gcount[v] != cnt) return;
+        G[(size_t)v * W + (w >> 6)] |= (uint64_t)1 << (w & 63);
+        glo[v] = std::min(glo[v], w >> 6);
+        ghi[v] = std::max(ghi[v], w >> 6);
+        gcount[v] = cnt + 1;
+    }
+    // number of the edges at v that are earlier than K
+    inline uint32_t earlier_at(int v, rank_t K) const {
+        const uint64_t* list = nl.data() + aoff[v];
+        return (uint32_t)(std::lower_bound(list, nl.data() + aoff[v + 1], (uint64_t)K << 32) - list);
+    }
+    // row x of G as the set of the neighbours of x through edges of rank < K
+    inline const uint64_t* graph_row_at(int x, rank_t K) {
+        const uint64_t* list = nl.data() + aoff[x];
+        const uint32_t deg = aoff[x + 1] - aoff[x], c = gcount[x];
+        if ((c == deg || (rank_t)(list[c] >> 32) >= K) && (c == 0 || (rank_t)(list[c - 1] >> 32) < K))
+            return &G[(size_t)x * W];
+        return graph_row(x, earlier_at(x, K));
+    }
+    // ------------------------------------------------------------------
+    // Dimension 1 with bit rows: following a working column edge by edge
+    // ------------------------------------------------------------------
+    // As in ripser-forest. The working column f is a set of edges, kept as a matrix of bits: bit w
+    // of row v of F says whether {v, w} is in f. In the step of e = {a, b} with partner p, rule 1
+    // makes f(e) = f(ap) + f(bp), and the triangles e + {w} with coefficient
+    // c(w) = f(e) + f(aw) + f(bw) = 1 are the bits of G[a] & G[b] & (F[a] ^ F[b] ^ f(e)), with f(e)
+    // extended to a whole word. The first of them is critical (rule 2), so the critical triangles
+    // of the step need not be known. All edges of f are earlier edges or e, so a step with no edge
+    // of f at a or b changes nothing.
+    struct Sweep1 {
+        std::vector<uint64_t> F;
+        std::vector<int32_t> deg;   // number of edges of f at each vertex
+        std::vector<int32_t> rows;  // rows of F written in this sweep
+        std::vector<uint8_t> inrows;
+    } sw1;
+    static inline bool sweep1_has(const uint64_t* Fu, int v) { return ((Fu[v >> 6] >> (v & 63)) & 1) != 0; }
+    // add the edge {u, v} to f, or remove it
+    inline void sweep1_flip(Sweep1& S, int u, int v) const {
+        WORK(sweep_flips);
+        uint64_t& x = S.F[(size_t)u * W + (v >> 6)];
+        const uint64_t m = (uint64_t)1 << (v & 63);
+        x ^= m;
+        const int d = (x & m) ? 1 : -1;
+        S.deg[u] += d;
+        S.deg[v] += d;
+        S.F[(size_t)v * W + (u >> 6)] ^= (uint64_t)1 << (u & 63);
+        if (!S.inrows[u]) S.inrows[u] = 1, S.rows.push_back(u);
+        if (!S.inrows[v]) S.inrows[v] = 1, S.rows.push_back(v);
+    }
+    // f := the edges of vlist that occur an odd number of times
+    void sweep1_load(Sweep1& S, std::vector<Entry>& vlist, const std::vector<int32_t>& vbuf) const {
+        WORK(sweeps);
+        if (S.F.empty()) {
+            S.F.assign((size_t)n * W, 0);
+            S.deg.assign(n, 0);
+            S.inrows.assign(n, 0);
+        }
+        for (int u : S.rows) {
+            std::fill(S.F.begin() + (size_t)u * W, S.F.begin() + (size_t)(u + 1) * W, (uint64_t)0);
+            S.deg[u] = 0;
+            S.inrows[u] = 0;
+        }
+        S.rows.clear();
+        std::sort(vlist.begin(), vlist.end());
+        for (size_t t = 0; t < vlist.size();) {
+            size_t u = t;
+            while (u < vlist.size() && vlist[u].r == vlist[t].r) ++u;
+            if ((u - t) & 1) sweep1_flip(S, vbuf[(size_t)vlist[t].at * 2], vbuf[(size_t)vlist[t].at * 2 + 1]);
+            t = u;
+        }
+    }
+    // the working column as a list: every edge once
+    void sweep1_support(const Sweep1& S, std::vector<Entry>& vlist, std::vector<int32_t>& vbuf) const {
+        vlist.clear();
+        vbuf.clear();
+        for (int u : S.rows) {
+            const uint64_t* Fu = &S.F[(size_t)u * W];
+            for (int t = u >> 6; t < W; ++t) {
+                uint64_t todo = Fu[t];
+                if (t == (u >> 6)) todo &= ~(((uint64_t)2 << (u & 63)) - 1);
+                for (; todo; todo &= todo - 1) {
+                    const int v = t * 64 + ctz64(todo);
+                    vlist.push_back({rk(u, v), (uint32_t)(vbuf.size() / 2), 0});
+                    vbuf.push_back(u);
+                    vbuf.push_back(v);
+                }
+            }
+        }
+    }
+    // The step of the edge e = {a, b} of rank K, which has a partner, with an edge of f at a or b:
+    // rule 1, and whether c(w) = 1 for some w. The earlier edges at a and at b are the first ca and
+    // cb entries of the lists by rank.
+    inline bool sweep1_step(Sweep1& S, rank_t K, uint32_t ca, uint32_t cb) {
+        const int a = elo[K], b = ehi[K], p = step[K].partner;
+        const uint64_t *Fa = &S.F[(size_t)a * W], *Fb = &S.F[(size_t)b * W];
+        bool fe = sweep1_has(Fa, b);
+        if (fe != (sweep1_has(Fa, p) != sweep1_has(Fb, p))) {
+            WORK(apparent_reductions);
+            sweep1_flip(S, a, b);
+            fe = !fe;
+        }
+        // If f has no edge at b, then f(e) = 0 and c(w) = f(aw), and the question is whether a
+        // neighbour of a in f is an earlier neighbour of b.
+        uint64_t any = 0;
+        if (!S.deg[b]) {
+            const uint64_t* Gb = graph_row(b, cb);
+            for (int t = glo[b]; t <= ghi[b]; ++t) any |= Fa[t] & Gb[t];
+        } else if (!S.deg[a]) {
+            const uint64_t* Ga = graph_row(a, ca);
+            for (int t = glo[a]; t <= ghi[a]; ++t) any |= Fb[t] & Ga[t];
+        } else {
+            const uint64_t *Ga = graph_row(a, ca), *Gb = graph_row(b, cb);
+            const uint64_t inv = fe ? ~(uint64_t)0 : 0;
+            const int wl = std::max(glo[a], glo[b]), wh = std::min(ghi[a], ghi[b]);
+            for (int t = wl; t <= wh; ++t) any |= Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ inv);
+        }
+#ifndef NDEBUG
+        {
+            // the same by the definition, with the earlier edges from the ranks
+            bool c = false;
+            for (int w = 0; w < n; ++w)
+                if (w != a && w != b && rk(a, w) < K && rk(b, w) < K && (fe != (sweep1_has(Fa, w) != sweep1_has(Fb, w))))
+                    c = true;
+            assert(c == (any != 0));
+        }
+#endif
+        return any != 0;
+    }
+    // the first w > after with c(w) = 1 in the step of the edge of rank K, or -1
+    inline int sweep1_next(Sweep1& S, rank_t K, uint32_t ca, uint32_t cb, int after) {
+        const int a = elo[K], b = ehi[K];
+        const uint64_t *Fa = &S.F[(size_t)a * W], *Fb = &S.F[(size_t)b * W];
+        const uint64_t *Ga = graph_row(a, ca), *Gb = graph_row(b, cb);
+        const uint64_t inv = sweep1_has(Fa, b) ? ~(uint64_t)0 : 0;
+        const int wl = std::max(glo[a], glo[b]), wh = std::min(ghi[a], ghi[b]);
+        const int ta = after < 0 ? -1 : after >> 6;
+        for (int t = std::max(wl, ta); t <= wh; ++t) {
+            uint64_t d = Ga[t] & Gb[t] & (Fa[t] ^ Fb[t] ^ inv);
+            if (t == ta) d &= ~(((uint64_t)2 << (after & 63)) - 1);
+            if (d) return t * 64 + ctz64(d);
+        }
+        return -1;
+    }
+    // Continue the reduction of a column of dimension 1 edge by edge. On entry the working column
+    // is given by vlist and vbuf (with multiplicity), and its coboundary is 0 on every triangle
+    // whose maximal edge has rank < K0. Returns true if there is a pivot (pK, pC); vlist and vbuf
+    // then hold the working column, each edge once. Returns false if the column has no pivot.
+    bool sweep1_column(rank_t K0, std::vector<Entry>& vlist, std::vector<int32_t>& vbuf, const Hash& pivots,
+                       const std::vector<int32_t>& v_verts, const std::vector<uint32_t>& col_vstart, rank_t& pK,
+                       index_t& pC) {
+        Sweep1& S = sw1;
+        sweep1_load(S, vlist, vbuf);
+        for (rank_t K = K0; (size_t)K < E; ++K) {
+            const int a = elo[K], b = ehi[K];
+            WORK(sweep_steps);
+            if (step[K].partner < 0 || !(S.deg[a] | S.deg[b])) continue;  // no triangle, or no edge of f at a or b
+            const uint32_t ca = epos[2 * (size_t)K] - aoff[a], cb = epos[2 * (size_t)K + 1] - aoff[b];
+            if (sweep1_step(S, K, ca, cb))
+                for (int w = -1; (w = sweep1_next(S, K, ca, cb, w)) >= 0;) {
+                    WORK(sweep_tests);
+#ifndef NDEBUG
+                    int32_t tri[3] = {a, b, w};
+                    std::sort(tri, tri + 3);
+                    assert(brute_key(tri, 3) == K && brute_type(tri, 3) == CRITICAL);
+#endif
+                    const int32_t j = pivots.get(K, w);
+                    if (j < 0) {
+                        sweep1_support(S, vlist, vbuf);
+                        pK = K;
+                        pC = w;
+                        return true;
+                    }
+                    WORK(collisions);
+                    for (uint32_t i = col_vstart[j]; i < col_vstart[j + 1]; ++i)
+                        sweep1_flip(S, v_verts[(size_t)i * 2], v_verts[(size_t)i * 2 + 1]);
+                }
+            // from the next step on, e is an earlier edge
+            graph_row_next(a, b, ca);
+            graph_row_next(b, a, cb);
+        }
+        return false;
+    }
+
+    struct Sweep2 {
+        std::vector<int32_t> slot;   // per edge, by rank: the number of its row, or -1
+        std::vector<uint64_t> T;     // the rows, W words each
+        std::vector<int32_t> cnt;    // per row: the number of triangles of f at the edge
+        std::vector<rank_t> used;    // the edge of each row
+        std::vector<uint64_t> M;     // bit v of row u is set iff f has a triangle at the edge {u, v}
+        std::vector<int32_t> mdeg;   // per vertex: the number of edges at it with a triangle of f
+        std::vector<uint64_t> L, P;  // per step: the lune, and the vertices x to look at
+        std::vector<uint64_t> zero;  // an empty row
+    } sw2;
+    inline const uint64_t* sweep2_row(const Sweep2& S, rank_t e) const {
+        const int32_t t = S.slot[e];
+        return t < 0 ? S.zero.data() : &S.T[(size_t)t * W];
+    }
+    // add the triangle {p, q, r} to f, or remove it, in the row of its edge {p, q} of rank e
+    inline void sweep2_flip_at(Sweep2& S, rank_t e, int p, int q, int r) const {
+        int32_t t = S.slot[e];
+        if (t < 0) {
+            t = (int32_t)S.used.size();
+            if ((size_t)(t + 1) * W > S.T.size()) {
+                S.T.resize(std::max((size_t)(t + 1) * W, 2 * S.T.size()), 0);
+                S.cnt.resize(S.T.size() / W, 0);
+            }
+            S.slot[e] = t;
+            S.used.push_back(e);
+        }
+        uint64_t& x = S.T[(size_t)t * W + (r >> 6)];
+        const uint64_t m = (uint64_t)1 << (r & 63);
+        x ^= m;
+        if (x & m) {
+            if (S.cnt[t]++) return;
+        } else if (--S.cnt[t])
+            return;
+        // the edge has its first triangle of f, or has lost its last one
+        S.M[(size_t)p * W + (q >> 6)] ^= (uint64_t)1 << (q & 63);
+        S.M[(size_t)q * W + (p >> 6)] ^= (uint64_t)1 << (p & 63);
+        const int d = S.cnt[t] ? 1 : -1;
+        S.mdeg[p] += d;
+        S.mdeg[q] += d;
+    }
+    // add the triangle {u, v, w} to f, or remove it; euv, euw, evw: the ranks of its edges
+    inline void sweep2_flip(Sweep2& S, int u, int v, int w, rank_t euv, rank_t euw, rank_t evw) const {
+        WORK(sweep_flips);
+        sweep2_flip_at(S, euv, u, v, w);
+        sweep2_flip_at(S, euw, u, w, v);
+        sweep2_flip_at(S, evw, v, w, u);
+    }
+    inline void sweep2_flip(Sweep2& S, const int32_t* t) const {
+        sweep2_flip(S, t[0], t[1], t[2], rk(t[0], t[1]), rk(t[0], t[2]), rk(t[1], t[2]));
+    }
+    // f := the triangles of vlist that occur an odd number of times
+    void sweep2_load(Sweep2& S, std::vector<Entry>& vlist, const std::vector<int32_t>& vbuf) const {
+        WORK(sweeps);
+        if (S.slot.empty()) {
+            S.slot.assign(E, -1);
+            S.M.assign((size_t)n * W, 0);
+            S.mdeg.assign(n, 0);
+            S.L.assign(W, 0);
+            S.P.assign(W, 0);
+            S.zero.assign(W, 0);
+        }
+        for (size_t i = 0; i < S.used.size(); ++i) {
+            const rank_t e = S.used[i];
+            S.slot[e] = -1;
+            if (!S.cnt[i]) continue;  // the row is empty
+            const int p = elo[e], q = ehi[e];
+            S.M[(size_t)p * W + (q >> 6)] &= ~((uint64_t)1 << (q & 63));
+            S.M[(size_t)q * W + (p >> 6)] &= ~((uint64_t)1 << (p & 63));
+            S.mdeg[p] = S.mdeg[q] = 0;
+            std::fill(S.T.begin() + i * W, S.T.begin() + (i + 1) * W, (uint64_t)0);
+            S.cnt[i] = 0;
+        }
+        S.used.clear();
+        std::sort(vlist.begin(), vlist.end());
+        for (size_t t = 0; t < vlist.size();) {
+            size_t u = t;
+            while (u < vlist.size() && vlist[u].r == vlist[t].r && vlist[u].c == vlist[t].c) ++u;
+            if ((u - t) & 1) sweep2_flip(S, &vbuf[(size_t)vlist[t].at * 3]);
+            t = u;
+        }
+    }
+    // the working column as a list: every triangle once, from the row of its two smallest vertices
+    void sweep2_support(const Sweep2& S, std::vector<Entry>& vlist, std::vector<int32_t>& vbuf) const {
+        vlist.clear();
+        vbuf.clear();
+        for (size_t i = 0; i < S.used.size(); ++i) {
+            if (!S.cnt[i]) continue;
+            const rank_t e = S.used[i];
+            const int u = elo[e], v = ehi[e];
+            const uint64_t* Tuv = &S.T[i * W];
+            for (int t = v >> 6; t < W; ++t) {
+                uint64_t todo = Tuv[t];
+                if (t == (v >> 6)) todo &= ~(((uint64_t)2 << (v & 63)) - 1);
+                for (; todo; todo &= todo - 1) {
+                    const int w = t * 64 + ctz64(todo);
+                    const rank_t ruw = rk(u, w), rvw = rk(v, w), r = std::max(e, std::max(ruw, rvw));
+                    vlist.push_back({r, (uint32_t)(vbuf.size() / 3), (index_t)(r == e ? w : r == ruw ? v : u)});
+                    vbuf.push_back(u);
+                    vbuf.push_back(v);
+                    vbuf.push_back(w);
+                }
+            }
+        }
+    }
+    // The children of the triangle e + {x} in the step of the edge e = {a, b} of rank K: the first
+    // w > after in low(x) with c(w, x) = 1, or -1. eax, ebx: the ranks of {a, x} and {b, x}; Gx: the
+    // earlier neighbours of x; lo..hi: the words in which low(x) can have vertices. If m is given
+    // (with after < 0), *m becomes min low(x), or stays -1 if low(x) is empty.
+    inline int sweep2_scan(const Sweep2& S, rank_t K, int x, rank_t eax, rank_t ebx, const uint64_t* Gx, int lo,
+                           int hi, int after, int* m) const {
+        const uint64_t *Tab = sweep2_row(S, K), *Tax = sweep2_row(S, eax), *Tbx = sweep2_row(S, ebx);
+        const uint64_t* L = S.L.data();
+        const int xw = x >> 6, aw = after < 0 ? -1 : after >> 6;
+        const uint64_t inv = ((Tab[xw] >> (x & 63)) & 1) ? ~(uint64_t)0 : 0;  // f(abx)
+        for (int t = std::max(lo, aw); t <= hi; ++t) {
+            uint64_t low = L[t] & Gx[t];
+            if (t == xw) low &= ((uint64_t)1 << (x & 63)) - 1;
+            if (t == aw) low &= ~(((uint64_t)2 << (after & 63)) - 1);
+            if (!low) continue;
+            if (m && *m < 0) *m = t * 64 + ctz64(low);
+            const uint64_t c = (Tax[t] ^ Tbx[t] ^ Tab[t] ^ inv) & low;
+            if (c) return t * 64 + ctz64(c);
+        }
+        return -1;
+    }
+    // The same while f has no triangle at e: then c(w, x) = f(awx) + f(bwx), and a triangle
+    // {a, w, x} or {b, w, x} of f lies in an earlier step, so that w and x are joined by an earlier
+    // edge. Hence the w in the lune below x with c(w, x) = 1 are the bits of the rows of {a, x}
+    // and {b, x} that differ, and the row of x in G is not needed. Returns the first of them, or -1.
+    inline int sweep2_scan_two(const Sweep2& S, int x, rank_t eax, rank_t ebx, int wl, int wh) const {
+        const uint64_t *Tax = sweep2_row(S, eax), *Tbx = sweep2_row(S, ebx);
+        const uint64_t* L = S.L.data();
+        const int xw = x >> 6;
+        for (int t = wl; t <= std::min(wh, xw); ++t) {
+            uint64_t c = (Tax[t] ^ Tbx[t]) & L[t];
+            if (t == xw) c &= ((uint64_t)1 << (x & 63)) - 1;
+            if (c) return t * 64 + ctz64(c);
+        }
+        return -1;
+    }
+    // is w the smallest vertex of low(x)? (w is in low(x); lo: the first word in which low(x) can
+    // have vertices)
+    inline bool sweep2_first_child(const Sweep2& S, const uint64_t* Gx, int lo, int w) const {
+        const uint64_t* L = S.L.data();
+        const int ww = w >> 6;
+        for (int t = lo; t < ww; ++t)
+            if (L[t] & Gx[t]) return false;
+        return !(L[ww] & Gx[ww] & (((uint64_t)1 << (w & 63)) - 1));
+    }
+    // the tetrahedron {a, b, w, x} with a < b and w < x: its vertices in increasing order
+    static inline void sweep2_tet(int a, int b, int w, int x, int32_t* v) {
+        const int32_t p[2] = {a, b}, r[2] = {w, x};
+        int i = 0, j = 0, k = 0;
+        while (i < 2 && j < 2) v[k++] = p[i] < r[j] ? p[i++] : r[j++];
+        while (i < 2) v[k++] = p[i++];
+        while (j < 2) v[k++] = r[j++];
+    }
+#ifndef NDEBUG
+    // is the triangle {u, v, w} in f? (All three rows have to agree.)
+    bool dbg2_has(const Sweep2& S, int u, int v, int w) const {
+        const int32_t x[3] = {u, v, w};
+        int have = 0;
+        for (int i = 0; i < 3; ++i) {
+            const uint64_t* r = sweep2_row(S, rk(x[i], x[(i + 1) % 3]));
+            const int t = x[(i + 2) % 3];
+            have += (int)((r[t >> 6] >> (t & 63)) & 1);
+        }
+        assert(have == 0 || have == 3);
+        return have != 0;
+    }
+    // every tetrahedron of the step of the edge of rank K has coefficient 0 in the coboundary of f
+    // (by the definition, with the earlier edges from the ranks)
+    void dbg2_step_done(const Sweep2& S, rank_t K) const {
+        const int a = elo[K], b = ehi[K];
+        std::vector<int> A;
+        for (int x = 0; x < n; ++x)
+            if (x != a && x != b && rk(a, x) < K && rk(b, x) < K) A.push_back(x);
+        for (size_t i = 0; i < A.size(); ++i)
+            for (size_t j = 0; j < i; ++j)
+                if (rk(A[j], A[i]) < K)
+                    assert(!(dbg2_has(S, a, A[j], A[i]) ^ dbg2_has(S, b, A[j], A[i]) ^ dbg2_has(S, a, b, A[j]) ^
+                             dbg2_has(S, a, b, A[i])));
+    }
+#endif
+    // The step of the edge e = {a, b} of rank K, which has a partner, with a triangle of f at a or
+    // b. The earlier edges at a and at b are the first ca and cb entries of the lists by rank. For
+    // a critical tetrahedron with coefficient 1, owned(C) is called with its index: it adds the
+    // reduction column of the column that owns the tetrahedron to f and returns true, or it
+    // returns false if no other column owns it. Returns the index of that tetrahedron, the pivot,
+    // in the second case, and -1 if the step ends without one.
+    template <class Owned> index_t sweep2_step(Sweep2& S, rank_t K, uint32_t ca, uint32_t cb, Owned&& owned) {
+        const int a = elo[K], b = ehi[K];
+        const uint64_t *Ga = graph_row(a, ca), *Gb = graph_row(b, cb);
+        const int wl = std::max(glo[a], glo[b]), wh = std::min(ghi[a], ghi[b]);
+        uint64_t *L = S.L.data(), *P = S.P.data();
+        // does f have a triangle at e?
+        auto at_e = [&]() {
+            const int32_t t = S.slot[K];
+            return t >= 0 && S.cnt[t] != 0;
+        };
+        bool fe = at_e();
+        // the vertices x to look at, in the words from t0 on: those with a triangle of f at {a, x} or
+        // {b, x}, and all of the lune if f has a triangle at e
+        auto parents = [&](int t0) {
+            const uint64_t *Ma = &S.M[(size_t)a * W], *Mb = &S.M[(size_t)b * W];
+            if (fe)
+                for (int t = t0; t <= wh; ++t) P[t] = L[t];
+            else
+                for (int t = t0; t <= wh; ++t) P[t] = L[t] & (Ma[t] | Mb[t]);
+        };
+        {
+            const uint64_t *Ma = &S.M[(size_t)a * W], *Mb = &S.M[(size_t)b * W];
+            const uint64_t all = fe ? ~(uint64_t)0 : 0;
+            uint64_t any = 0;
+            for (int t = wl; t <= wh; ++t) {
+                L[t] = Ga[t] & Gb[t];
+                any |= P[t] = L[t] & (Ma[t] | Mb[t] | all);
+            }
+            if (!any) return -1;
+        }
+        for (int t = wl; t <= wh; ++t) {
+            uint64_t todo = P[t];
+            while (todo) {
+                const int x = t * 64 + ctz64(todo);
+                todo &= todo - 1;
+                const rank_t eax = rk(a, x), ebx = rk(b, x);
+                const uint64_t* Gx;
+                int lo, hi, m = -1, w;
+                if (!fe) {
+                    w = sweep2_scan_two(S, x, eax, ebx, wl, wh);
+                    if (w < 0) continue;  // all children of e + {x} have coefficient 0
+                    Gx = graph_row_at(x, K);
+                    lo = std::max(wl, glo[x]), hi = std::min(std::min(wh, ghi[x]), t);
+                    assert((Gx[w >> 6] >> (w & 63)) & 1);
+                    if (sweep2_first_child(S, Gx, lo, w)) m = w;
+                } else {
+                    Gx = graph_row_at(x, K);
+                    lo = std::max(wl, glo[x]), hi = std::min(std::min(wh, ghi[x]), t);
+                    w = sweep2_scan(S, K, x, eax, ebx, Gx, lo, hi, -1, &m);
+                    if (w < 0) continue;  // e + {x} has no children, or all of them have coefficient 0
+                }
+                int32_t tet[4];
+                if (w == m) {
+                    // rule 1: the first child of e + {x} has coefficient 1
+                    WORK(apparent_reductions);
+#ifndef NDEBUG
+                    {
+                        int32_t tri[3] = {a, b, x};
+                        std::sort(tri, tri + 3);
+                        sweep2_tet(a, b, m, x, tet);
+                        assert(brute_key(tri, 3) == K && brute_type(tri, 3) == LOWER);
+                        assert(brute_key(tet, 4) == K && brute_type(tet, 4) == UPPER);
+                    }
+#endif
+                    sweep2_flip(S, a, b, x, K, eax, ebx);
+                    w = sweep2_scan(S, K, x, eax, ebx, Gx, lo, hi, m, nullptr);
+                }
+                while (w >= 0) {
+                    // rule 2: e + {w, x} is critical
+                    WORK(sweep_tests);
+#ifndef NDEBUG
+                    sweep2_tet(a, b, w, x, tet);
+                    assert(brute_key(tet, 4) == K && brute_type(tet, 4) == CRITICAL);
+#endif
+                    const index_t C = B(w, 1) + B(x, 2);
+                    if (!owned(C)) return C;
+                    w = sweep2_scan(S, K, x, eax, ebx, Gx, lo, hi, w, nullptr);
+                }
+                // f has changed: the vertices to look at behind x
+                fe = at_e();
+                parents(t);
+                todo = P[t] & ~(((uint64_t)2 << (x & 63)) - 1);
+            }
+        }
+        return -1;
+    }
+    // Continue the reduction of a column of dimension 2 edge by edge. On entry the working column
+    // is given by vlist and vbuf (with multiplicity), and its coboundary is 0 on every tetrahedron
+    // whose maximal edge has rank < K0. Returns true if there is a pivot (pK, pC); vlist and vbuf
+    // then hold the working column, each triangle once. Returns false if the column has no pivot.
+    bool sweep2_column(rank_t K0, std::vector<Entry>& vlist, std::vector<int32_t>& vbuf, const Hash& pivots,
+                       const std::vector<int32_t>& v_verts, const std::vector<uint32_t>& col_vstart, rank_t& pK,
+                       index_t& pC) {
+        Sweep2& S = sw2;
+        sweep2_load(S, vlist, vbuf);
+        for (rank_t K = K0; (size_t)K < E; ++K) {
+            const int a = elo[K], b = ehi[K];
+            WORK(sweep_steps);
+            if (step[K].partner < 0 || !(S.mdeg[a] | S.mdeg[b])) {  // no tetrahedron, or no triangle of f at a or b
+#ifndef NDEBUG
+                if (n <= 24) dbg2_step_done(S, K);
+#endif
+                continue;
+            }
+            const uint32_t ca = epos[2 * (size_t)K] - aoff[a], cb = epos[2 * (size_t)K + 1] - aoff[b];
+            const index_t C = sweep2_step(S, K, ca, cb, [&](index_t C) {
+                const int32_t j = pivots.get(K, C);
+                if (j < 0) return false;
+                WORK(collisions);
+                for (uint32_t i = col_vstart[j]; i < col_vstart[j + 1]; ++i) sweep2_flip(S, &v_verts[(size_t)i * 3]);
+                return true;
+            });
+            if (C >= 0) {
+                sweep2_support(S, vlist, vbuf);
+                pK = K;
+                pC = C;
+                return true;
+            }
+#ifndef NDEBUG
+            dbg2_step_done(S, K);
+#endif
+            // from the next step on, e is an earlier edge
+            graph_row_next(a, b, ca);
+            graph_row_next(b, a, cb);
+        }
+        return false;
     }
 
 #ifndef NDEBUG
@@ -1789,6 +2573,8 @@ struct Engine {
     }
 #endif
 
+    // The reduction of a dimension with coboundary streams. Dimension 1 comes here with bit rows;
+    // with lists it has its stored coboundaries (reduce_dimension_1).
     void reduce_dimension(int dim, const std::vector<int32_t>& cv, const std::vector<rank_t>& cr,
                           const std::vector<uint32_t>& cf, const Hash& cleared, Hash& pivots) {
         {
@@ -1798,6 +2584,7 @@ struct Engine {
         }
         const int q = dim + 1;
         const size_t ncols = cr.size();
+        const bool sweeps = q <= 3 && bits && sweep_after >= 0;
         // reduction columns of the columns with a pivot: flattened simplices
         std::vector<int32_t> v_verts;
         std::vector<rank_t> v_rank;
@@ -1807,13 +2594,6 @@ struct Engine {
         RadixHeap heap;
         auto hpush = [&](int id) {
             if (id >= 0) heap.push({pool[id].hK, id, pool[id].hC});
-        };
-        // the working column: simplices with their keys, with multiplicity
-        struct Entry {
-            rank_t r;
-            uint32_t at;  // position in vbuf
-            index_t c;
-            bool operator<(const Entry& o) const { return r < o.r || (r == o.r && c < o.c); }
         };
         std::vector<Entry> vlist;
         std::vector<int32_t> vbuf;
@@ -1825,7 +2605,7 @@ struct Engine {
             if (cleared.get(sr, sc) >= 0) continue;
             WORK(columns);
 #ifndef NDEBUG
-            assert(brute_type(sv, q) == CRITICAL && brute_key(sv, q) == sr);
+            assert((q == 2 || brute_type(sv, q) == CRITICAL) && brute_key(sv, q) == sr);
             rank_t lastK = -1;
             index_t lastC = -1;
             if (cf[ci] != NO_FIRST) {
@@ -1876,6 +2656,20 @@ struct Engine {
                     const int s0 = heap.pop();
                     Stream& h = pool[s0];
                     if (h.hC < 0) {
+                        if (sweeps && (long long)npool >= sweep_after) {
+                            // The working column is large and a stream would have to be looked at
+                            // further: follow the column edge by edge instead. Every key in the
+                            // heap has rank at least h.hK, so the coboundary of the working column
+                            // is 0 on the tetrahedra of the earlier steps: on the upper and
+                            // critical ones because the streams have passed them, and then on the
+                            // lower ones as well, since the first tetrahedron with coefficient 1 is
+                            // never lower.
+                            found = q == 2 ? sweep1_column(h.hK, vlist, vbuf, pivots, v_verts, col_vstart, pK, pC)
+                                           : sweep2_column(h.hK, vlist, vbuf, pivots, v_verts, col_vstart, pK, pC);
+                            ptype = CRITICAL;
+                            heap.clear();
+                            break;
+                        }
                         // a lower bound: look only as far as the next stream requires
                         refine(h, heap.empty() ? RINF - 1 : heap.top().K);
 #ifndef NDEBUG
@@ -1931,6 +2725,8 @@ struct Engine {
                 }
                 if (!found) {
                     out.inf(birth);
+                    if (q == 2) ++essential1;
+                    if (q == 2 && attempt) return;
                     break;
                 }
                 const int32_t j = pivots.get(pK, pC);
@@ -1962,7 +2758,7 @@ struct Engine {
                     }
 #ifndef NDEBUG
                     assert(brute_key(rho, q) == pK && brute_type(ptau, q + 1) == UPPER);
-                    assert(brute_type(rho, q) == LOWER);
+                    assert(q == 2 || brute_type(rho, q) == LOWER);
 #endif
                     hpush(make_stream(rho, q, pK, pK, pC, mres));
                     vlist.push_back({pK, (uint32_t)(vbuf.size() / q), res_index(rho, q, eu, ev)});
@@ -1990,6 +2786,8 @@ struct Engine {
                 }
                 col_vstart.push_back((uint32_t)v_rank.size());
 #ifndef NDEBUG
+                if (q == 2)
+                    dbg_check_cocycle(&v_rank[col_vstart[col]], (size_t)(col_vstart[col + 1] - col_vstart[col]), pK, pC);
                 if (q == 3)
                     dbg_check_cocycle2(&v_verts[(size_t)col_vstart[col] * 3],
                                        (size_t)(col_vstart[col + 1] - col_vstart[col]), pK, pC);
@@ -2002,21 +2800,34 @@ struct Engine {
     void compute() {
         forward();
         if (dim_max < 1) return;
-        build_coboundaries();
-        PHASE("coboundaries");
-#ifdef PHASE_TIMES
-        fprintf(stderr, "PHASE counts: edges %zu, columns of dimension 1 %zu, critical triangles %zu, entries %u\n", E,
-                crit_edges.size(), c2.size(), coboff[E]);
-#endif
+        mmark.assign(n, 0);
+        if (use_matrix) {
+            rmat.resize((size_t)n * n + 8);
+            std::fill(rmat.begin(), rmat.end(), RINF);
+            for (int v = 0; v < n; ++v) {
+                rank_t* row = rmat.data() + (size_t)v * n;
+                for (uint32_t k = aoff[v]; k < aoff[v + 1]; ++k) row[(uint32_t)nl[k]] = (rank_t)(nl[k] >> 32);
+            }
+            PHASE("rank matrix");
+        }
         Hash cleared, pivots;
-        reduce_dimension_1(pivots);
+        if (bits) {
+            // the columns of dimension 1 as simplices
+            std::vector<int32_t> cv(2 * crit_edges.size());
+            for (size_t i = 0; i < crit_edges.size(); ++i) cv[2 * i] = elo[crit_edges[i]], cv[2 * i + 1] = ehi[crit_edges[i]];
+            cleared.init(0);
+            reduce_dimension(1, cv, crit_edges, std::vector<uint32_t>(crit_edges.size(), NO_FIRST), cleared, pivots);
+        } else {
+            build_coboundaries();
+            PHASE("coboundaries");
+            reduce_dimension_1(pivots);
+            // the lists of dimension 1 are no longer needed
+            hvec<uint32_t>().swap(cob);
+            hvec<uint32_t>().swap(coboff);
+        }
         PHASE("reduce1");
         if (dim_max < 2) return;
         std::swap(cleared, pivots);
-        // the lists of dimension 1 are no longer needed
-        hvec<uint32_t>().swap(cob);
-        hvec<uint32_t>().swap(coboff);
-        mmark.assign(n, 0);
         for (int dim = 2; dim <= dim_max; ++dim) {
             reduce_dimension(dim, crit_v[dim], crit_r[dim], crit_f[dim], cleared, pivots);
             std::swap(cleared, pivots);
@@ -2060,32 +2871,47 @@ static inline bool number_start(char c) { return (c >= '0' && c <= '9') || c == 
 enum Format { BINARY, LOWER_DISTANCE, SPARSE, POINT_CLOUD };
 
 // the edges up to the threshold from the lower triangle of a distance matrix, row by row
-static bool edges_from_lower(const value_t* D, size_t m, value_t& threshold, int& n, std::vector<RawEdge>& raw) {
-    n = (int)((1 + std::sqrt(1.0 + 8.0 * (double)m)) / 2 + 0.5);
-    if ((size_t)n * (n - 1) / 2 != m) {
-        fprintf(stderr, "input holds %zu values, which is not a lower triangular matrix\n", m);
-        return false;
-    }
-    if (threshold == std::numeric_limits<value_t>::max()) {
-        // enclosing radius: min over i of max over j of d(i, j)
-        std::vector<value_t> rmax(n, 0);
-        for (int j = 1; j < n; ++j) {
-            const value_t* r = D + (size_t)j * (j - 1) / 2;
-            value_t mj = 0;
-            for (int i = 0; i < j; ++i) {
-                mj = std::max(mj, r[i]);
-                rmax[i] = std::max(rmax[i], r[i]);
-            }
-            rmax[j] = std::max(rmax[j], mj);
+// The lower triangle of a distance matrix, row by row: d(i, j) for i < j is D[j * (j - 1) / 2 + i].
+// the number of points of m values (-1: m is no triangular number)
+static int lower_points(size_t m) {
+    const int n = (int)((1 + std::sqrt(1.0 + 8.0 * (double)m)) / 2 + 0.5);
+    return (size_t)n * (n - 1) / 2 == m ? n : -1;
+}
+// enclosing radius: min over i of max over j of d(i, j)
+static value_t enclosing_radius(const value_t* D, int n) {
+    std::vector<value_t> rmax(n, 0);
+    for (int j = 1; j < n; ++j) {
+        const value_t* r = D + (size_t)j * (j - 1) / 2;
+        value_t mj = 0;
+        for (int i = 0; i < j; ++i) {
+            mj = std::max(mj, r[i]);
+            rmax[i] = std::max(rmax[i], r[i]);
         }
-        threshold = n ? *std::min_element(rmax.begin(), rmax.end()) : 0;
+        rmax[j] = std::max(rmax[j], mj);
     }
+    return n ? *std::min_element(rmax.begin(), rmax.end()) : 0;
+}
+// the edges up to the threshold whose keys are below the bound
+static void edges_from_lower(const value_t* D, int n, value_t threshold, uint64_t bound, std::vector<RawEdge>& raw) {
     for (int j = 1; j < n; ++j) {
         const value_t* r = D + (size_t)j * (j - 1) / 2;
         for (int i = 0; i < j; ++i)
-            if (r[i] <= threshold) raw.push_back({(uint32_t)i, (uint32_t)j, fkey(r[i])});
+            if (r[i] <= threshold && fkey(r[i]) < bound) raw.push_back({(uint32_t)i, (uint32_t)j, fkey(r[i])});
     }
-    return true;
+}
+// Is there a point w with d(i, w) < d(i, j) and d(j, w) < d(i, j), for i < j? Then the edges from w
+// to i and j come before the edge {i, j}, whatever the order of edges of equal length.
+static bool shorter_way(const value_t* D, int n, int i, int j) {
+    const value_t *ri = D + (size_t)i * (i - 1) / 2, *rj = D + (size_t)j * (j - 1) / 2;
+    const value_t L = rj[i];
+    for (int w = 0; w < i; ++w)
+        if (ri[w] < L && rj[w] < L) return true;
+    for (int w = i + 1; w < n; ++w) {
+        if (w == j) continue;
+        const value_t di = D[(size_t)w * (w - 1) / 2 + i], dj = w < j ? rj[w] : D[(size_t)w * (w - 1) / 2 + j];
+        if (di < L && dj < L) return true;
+    }
+    return false;
 }
 
 int main(int argc, char** argv) {
@@ -2094,13 +2920,16 @@ int main(int argc, char** argv) {
     value_t threshold = std::numeric_limits<value_t>::max();
     long long sweep = SWEEP_AFTER;
     Format format = BINARY;
+    double horizon = -1;  // --horizon: the part of the edges of the first attempt (0: none; -1: the default)
     Engine en;
+    bool threshold_given = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool has = i + 1 < argc;
         if (a == "--dim" && has) dim_max = atoi(argv[++i]);
-        else if (a == "--threshold" && has) threshold = (value_t)atof(argv[++i]);
+        else if (a == "--threshold" && has) threshold = (value_t)atof(argv[++i]), threshold_given = true;
         else if (a == "--ratio" && has) out.ratio = (float)atof(argv[++i]);
+        else if (a == "--horizon" && has) horizon = atof(argv[++i]);
         else if (a == "--sweep" && has) {
             const std::string o = argv[++i];
             sweep = o == "never" ? -1 : atoll(o.c_str());
@@ -2112,6 +2941,15 @@ int main(int argc, char** argv) {
             else if (o == "never") en.bit_rows = -1;
             else {
                 fprintf(stderr, "--bit-rows takes auto, always or never\n");
+                return 1;
+            }
+        } else if (a == "--rank-matrix" && has) {
+            const std::string o = argv[++i];
+            if (o == "auto") en.rank_matrix = 0;
+            else if (o == "always") en.rank_matrix = 1;
+            else if (o == "never") en.rank_matrix = -1;
+            else {
+                fprintf(stderr, "--rank-matrix takes auto, always or never\n");
                 return 1;
             }
         } else if (a == "--ties" && has) {
@@ -2144,14 +2982,14 @@ int main(int argc, char** argv) {
     std::vector<RawEdge> raw;
     bool cns_sorted = false;
     int n = 0;
+    hvec<value_t> D;      // the lower triangle of the distance matrix, if the input is one
+    bool matrix = false;
     if (format == BINARY) {
-        hvec<value_t> D;
         if (!read_all(filename, D)) {
             fprintf(stderr, "cannot read %s\n", filename ? filename : "the input");
             return 1;
         }
-        if (!edges_from_lower(D.data(), D.size(), threshold, n, raw)) return 1;
-        cns_sorted = true;
+        matrix = true;
     } else {
         std::vector<char> buf;
         if (!read_all(filename, buf)) {
@@ -2159,7 +2997,6 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (format == LOWER_DISTANCE) {
-            std::vector<value_t> D;
             for (char* s = buf.data(); *s;) {
                 if (!number_start(*s)) {
                     ++s;
@@ -2174,8 +3011,7 @@ int main(int argc, char** argv) {
                 D.push_back(x);
                 s = e;
             }
-            if (!edges_from_lower(D.data(), D.size(), threshold, n, raw)) return 1;
-            cns_sorted = true;
+            matrix = true;
         } else if (format == SPARSE) {
             // lines "i j length"; a pair given several times keeps its smallest length
             for (char* s = buf.data(); *s;) {
@@ -2243,7 +3079,14 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < d; ++k) acc = acc + (x[k] - y[k]) * (x[k] - y[k]);
                 return std::sqrt(acc);
             };
-            if (threshold == std::numeric_limits<value_t>::max()) {
+            if (!threshold_given && n <= MATRIX_POINTS) {
+                // without a threshold: the distance matrix
+                D.resize((size_t)n * (n - 1) / 2);
+                value_t* at = D.data();
+                for (int j = 1; j < n; ++j)
+                    for (int i = 0; i < j; ++i) *at++ = dist(i, j);
+                matrix = true;
+            } else if (!threshold_given) {
                 std::vector<value_t> rmax(n, 0);
                 for (int j = 1; j < n; ++j)
                     for (int i = 0; i < j; ++i) {
@@ -2253,6 +3096,7 @@ int main(int argc, char** argv) {
                     }
                 threshold = n ? *std::min_element(rmax.begin(), rmax.end()) : 0;
             }
+            if (!matrix) {
             // Pairs within the threshold. A distance in single precision is at least the
             // difference in any one coordinate, so with cells a little wider than the threshold
             // in up to three coordinates (those with the most cells), two points within the
@@ -2312,7 +3156,17 @@ int main(int argc, char** argv) {
                             if (o < keys.size() && keys[o] == key) pairs(start[c], start[c + 1], start[o], start[o + 1]);
                         }
             }
+            }
         }
+    }
+    if (matrix) {
+        n = lower_points(D.size());
+        if (n < 0) {
+            fprintf(stderr, "input holds %zu values, which is not a lower triangular matrix\n", D.size());
+            return 1;
+        }
+        if (!threshold_given) threshold = enclosing_radius(D.data(), n);
+        cns_sorted = true;
     }
     PHASE("input");
     en.n = n;
@@ -2322,7 +3176,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "dimension too large\n");
         return 1;
     }
-    if (raw.size() >= ((size_t)1 << 30) || n >= (1 << 29)) {
+    if (raw.size() >= ((size_t)1 << 30) || D.size() >= ((size_t)1 << 30) || n >= (1 << 29)) {
         fprintf(stderr, "at most 2^30 edges and 2^29 points are supported\n");
         return 1;
     }
@@ -2330,16 +3184,87 @@ int main(int argc, char** argv) {
         fprintf(stderr, "too many simplices: binomial(%d, %d) overflows a 64-bit index\n", n, en.dim_max);
         return 1;
     }
-    en.set_edges(raw, cns_sorted);
-    {
+    auto header = [&](size_t edges) {
         char t[160];
         if (format == SPARSE && threshold == std::numeric_limits<value_t>::max())
-            snprintf(t, sizeof t, "sparse distance matrix with %d points and %zu edges\n", n, en.E);
+            snprintf(t, sizeof t, "sparse distance matrix with %d points and %zu edges\n", n, edges);
         else
-            snprintf(t, sizeof t, "sparse distance matrix with %d points and %zu edges, using threshold at %.10g\n", n, en.E,
+            snprintf(t, sizeof t, "sparse distance matrix with %d points and %zu edges, using threshold at %.10g\n", n, edges,
                      (double)threshold);
         out.str(t);
+    };
+    // Horizon. A run up to dimension 1 on a distance matrix without a threshold first takes only
+    // the shortest edges (an eighth of them, or the part given by --horizon). The result is that
+    // of all edges if the graph of these edges is connected, every column of dimension 1 has a
+    // pivot, and for every longer edge {i, j} some point is nearer to i and to j than they are to
+    // each other. Then the spanning forest lies in that graph, no longer edge is a column, since
+    // its lune is not empty, and every column is reduced as it would be with all edges, up to its
+    // pivot. Otherwise the output is given up, and all edges are taken.
+    if (horizon < 0) horizon = threshold_given ? 0 : HORIZON;
+    if (matrix && horizon > 0 && horizon < 1 && en.dim_max == 1) {
+        // a length that leaves about this part of the edges below it, from a sample of the lengths
+        std::vector<uint32_t> sample;
+        const size_t stride = D.size() / 200000 + 1;
+        for (size_t i = stride / 2; i < D.size(); i += stride)
+            if (D[i] <= threshold) sample.push_back(fkey(D[i]));
+        uint64_t bound = 0;
+        if (!sample.empty()) {
+            const size_t k = std::min(sample.size() - 1, (size_t)(horizon * (double)sample.size()));
+            std::nth_element(sample.begin(), sample.begin() + k, sample.end());
+            bound = (uint64_t)sample[k] + 1;
+        }
+        std::vector<RawEdge> shortest;
+        size_t all = 0;
+        for (size_t i = 0; i < D.size(); ++i) all += D[i] <= threshold;
+        if (bound) edges_from_lower(D.data(), n, threshold, bound, shortest);
+        const size_t below = shortest.size();
+        if (below && below < all) {
+            Engine* first = new Engine(en);
+            first->attempt = true;
+            // the ranks are looked up as they will be with all edges
+            if (en.rank_matrix == 0 && (uint64_t)8 * all >= (uint64_t)n * n) first->rank_matrix = 1;
+            const size_t mark = out.buf.size();
+            first->set_edges(shortest, true);
+            header(all);
+            PHASE("edges");
+            first->compute();
+            bool ok = first->components == 1 && first->essential1 == 0;
+            // For a longer edge {i, j}, the nearest neighbours of i are tried first: they are
+            // nearer to i than j is, and most of them are nearer to j than i is.
+            size_t checked = 0;
+            for (int j = 1; j < n && ok; ++j) {
+                const value_t* r = D.data() + (size_t)j * (j - 1) / 2;
+                for (int i = 0; i < j && ok; ++i) {
+                    const value_t len = r[i];
+                    if (!(len <= threshold) || fkey(len) < bound) continue;
+                    ++checked;
+                    bool found = false;
+                    const uint64_t* near = first->nl.data() + first->aoff[i];
+                    const uint32_t tries = std::min<uint32_t>(16, first->aoff[i + 1] - first->aoff[i]);
+                    for (uint32_t k = 0; k < tries && !found; ++k) {
+                        const size_t w = (uint32_t)near[k];
+                        found = (w < (size_t)j ? r[w] : D[w * (w - 1) / 2 + j]) < len;
+                    }
+                    ok = found || shorter_way(D.data(), n, i, j);
+                }
+            }
+            delete first;
+#ifdef PHASE_TIMES
+            fprintf(stderr, "PHASE horizon: %zu of %zu edges, %zu longer edges checked: %s\n", below, all, checked,
+                    ok ? "kept" : "given up");
+#endif
+            PHASE("longer edges");
+            if (ok) return 0;
+            out.buf.resize(mark);
+        }
     }
+    if (matrix) {
+        edges_from_lower(D.data(), n, threshold, (uint64_t)1 << 32, raw);
+        hvec<value_t>().swap(D);
+        PHASE("all edges");
+    }
+    en.set_edges(raw, cns_sorted);
+    header(en.E);
     PHASE("edges");
     en.compute();
 }
