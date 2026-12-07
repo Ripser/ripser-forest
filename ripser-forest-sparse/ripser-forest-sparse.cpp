@@ -289,6 +289,17 @@ struct Engine {
     std::vector<std::vector<uint32_t>> crit_f;  // first cofacets
     long long sweep_after = SWEEP_AFTER;
     bool sweep_auto = true;
+    // Bit rows. If the graph has at least one edge for every 128 pairs of points, that is, one
+    // neighbour per word of a row of n bits on average, the graph of the earlier edges is also
+    // kept as a matrix of bits (n * n / 8 bytes, which is then no more than the lists by rank).
+    // Row v of G holds the first gcount[v] entries of the list of v by rank; glo[v]..ghi[v] are
+    // the words that have ever been nonzero.
+    int bit_rows = 0;  // --bit-rows: 0 by the rule above, 1 always, -1 never
+    bool bits = false;
+    int W = 0;         // words of a row
+    std::vector<uint64_t> G;
+    std::vector<uint32_t> gcount;
+    std::vector<int32_t> glo, ghi;
 
     inline const uint64_t* abegin(int v) const { return adj.data() + aoff[v]; }
     inline const uint64_t* aend(int v) const { return adj.data() + aoff[v + 1]; }
@@ -540,6 +551,7 @@ struct Engine {
     std::vector<uint8_t> built;
     std::vector<int32_t> stack;
     int LW = 0;
+    const uint64_t* lmask = nullptr;  // with bit rows: the lune of the step in work
     // critical cells as they are found, with the ranks of their steps; sorted by rank at the end
     struct Found2 {
         rank_t r;
@@ -567,6 +579,7 @@ struct Engine {
     }
     // row i: the positions j with x_j an earlier neighbour of x_i
     const uint64_t* row(int i) {
+        if (bits) return &G[(size_t)i * W];  // positions are vertices; the lune is in lmask
         uint64_t* r = &rows[(size_t)i * LW];
         if (built[i]) return r;
         built[i] = 1;
@@ -594,6 +607,7 @@ struct Engine {
         for (int t = x >> 6; t < LW; ++t) {
             uint64_t u = r[0][t];
             for (int k = 1; k < depth; ++k) u &= r[k][t];
+            if (lmask) u &= lmask[t];
             if (t == (x >> 6)) u &= ~(((uint64_t)2 << (x & 63)) - 1);
             if (!u) continue;
             const int w = t * 64 + ctz64(u);
@@ -630,12 +644,15 @@ struct Engine {
             if (cand[w]) first = w * 64 + ctz64(cand[w]);
         const int dim = depth + 2;
         uint64_t* nxt = &scratch[(size_t)(depth + 1) * LW];
+        // at the top level, a child that is joined to the first child has a child itself
+        const uint64_t* rf = dim == D ? row(first) : nullptr;
         for (int w = first >> 6; w < nw; ++w) {
-            uint64_t bits = cand[w];
-            if (w == (first >> 6)) bits &= ~((uint64_t)1 << (first & 63));
-            while (bits) {
-                const int x = w * 64 + ctz64(bits);
-                bits &= bits - 1;
+            uint64_t todo = cand[w];
+            if (rf) todo &= ~rf[w];
+            if (w == (first >> 6)) todo &= ~((uint64_t)1 << (first & 63));
+            while (todo) {
+                const int x = w * 64 + ctz64(todo);
+                todo &= todo - 1;
                 const uint64_t* rx = row(x);
                 uint64_t any = 0;
                 if (dim == D) {
@@ -742,6 +759,140 @@ struct Engine {
         found_v.assign(D + 2, {});
         found_r.assign(D + 2, {});
         found_f.assign(D + 2, {});
+        step.resize(E + 1);
+        bits = bit_rows > 0 || (bit_rows == 0 && (uint64_t)128 * E >= (uint64_t)n * n);
+        if (bits) forward_bits();
+        else forward_lists();
+        PHASE("steps");
+        for (size_t r = 0; r < E; ++r)
+            if (step[r].partner < 0 && !mst[r]) crit_edges.push_back((rank_t)r);
+        // the critical triangles by step (those of a step are together)
+        for (size_t r = 0; r <= E; ++r) step[r].c2 = 0;
+        for (const Found2& f : found2) ++step[f.r + 1].c2;
+        for (size_t r = 0; r < E; ++r) step[r + 1].c2 += step[r].c2;
+        c2.resize(found2.size());
+        for (size_t i = 0; i < found2.size();) {
+            size_t j = i;
+            uint32_t at = step[found2[i].r].c2;
+            while (j < found2.size() && found2[j].r == found2[i].r) c2[at++] = found2[j++].c;
+            i = j;
+        }
+        std::vector<Found2>().swap(found2);
+        if (bits) {
+            // The ranks of the edges from the vertices of every edge to its partner and to the
+            // third vertices of its critical triangles, vertex by vertex: the ranks at a vertex are
+            // spread out over the points, and looked up for the edges at it.
+            std::vector<rank_t> at(n, 0);
+            for (int a = 0; a < n; ++a) {
+                const uint64_t* la = nl.data() + aoff[a];
+                const uint32_t deg = aoff[a + 1] - aoff[a];
+                for (uint32_t k = 0; k < deg; ++k) at[(uint32_t)la[k]] = (rank_t)(la[k] >> 32);
+                for (uint32_t k = 0; k < deg; ++k) {
+                    if (k + 8 < deg) __builtin_prefetch(&step[la[k + 8] >> 32]);
+                    const rank_t r = (rank_t)(la[k] >> 32);
+                    const bool lo = a < (int)(uint32_t)la[k];
+                    Step& st = step[r];
+                    if (st.partner >= 0) (lo ? st.pa : st.pb) = at[st.partner];
+                    for (uint32_t t = st.c2; t < step[r + 1].c2; ++t) (lo ? c2[t].ra : c2[t].rb) = at[c2[t].w];
+                }
+            }
+            PHASE("ranks");
+        }
+        finish_forward();
+    }
+
+    // The forward pass with bit rows, edge by edge in order of rank: the rows of the two vertices
+    // of an edge then hold the earlier edges, and their common bits are the lune.
+    void forward_bits() {
+        W = (n + 63) / 64;
+        G.assign((size_t)n * W, 0);
+        gcount.assign(n, 0);
+        glo.assign(n, W);
+        ghi.assign(n, -1);
+        if (scratch.size() < (size_t)(D + 3) * W) scratch.resize((size_t)(D + 3) * W);
+        uint64_t* const Lw = &scratch[0];                      // the lune
+        uint64_t* const A = &scratch[(size_t)(D + 2) * W];     // lune vertices not known to be lower
+        LW = W;
+        lmask = Lw;
+        lune.resize(n);
+        for (int x = 0; x < n; ++x) lune[x] = {x, 0, 0, 0};  // positions in the lune are vertices
+        for (size_t r = 0; r < E; ++r) {
+            const int a = elo[r], b = ehi[r];
+            const uint64_t *Ga = &G[(size_t)a * W], *Gb = &G[(size_t)b * W];
+            const int wl = D > 2 ? 0 : std::max(glo[a], glo[b]), wh = D > 2 ? W - 1 : std::min(ghi[a], ghi[b]);
+            int p = -1, cl = W, ch = -1;
+            for (int t = wl; t <= wh; ++t) {
+                const uint64_t v = Ga[t] & Gb[t];
+                Lw[t] = v;
+                if (v) {
+                    if (p < 0) p = t * 64 + ctz64(v);
+                    if (cl > t) cl = t;
+                    ch = t;
+                }
+            }
+            Step& st = step[r];
+            st.partner = p;
+            st.pa = st.pb = p < 0 ? -1 : 0;
+            if (p >= 0 && D > 2) {
+                cur = (rank_t)r;
+                cur_lo = a;
+                cur_hi = b;
+                walk(Lw, W, 0);
+            } else if (p >= 0) {
+                // The triangle e + {x} is lower iff x has an earlier neighbour below it in the lune.
+                // The lune vertices joined to the partner are lower; the others are taken in
+                // increasing order, and each takes its earlier neighbours above it off the list.
+                const uint64_t* Gp = &G[(size_t)p * W];
+                uint64_t left = 0;
+                for (int t = cl; t <= ch; ++t) left |= A[t] = Lw[t] & ~Gp[t];
+                A[p >> 6] &= ~((uint64_t)1 << (p & 63));
+                if (left)
+                    for (int t = cl; t <= ch; ++t)
+                        while (A[t]) {
+                            const int x = t * 64 + ctz64(A[t]);
+                            const uint64_t* Gx = &G[(size_t)x * W];
+                            WORK(attention);
+                            uint64_t lower = 0;
+                            for (int u = std::max(cl, glo[x]); u < t && !lower; ++u) lower = Lw[u] & Gx[u];
+                            if (!lower) lower = Lw[t] & Gx[t] & (((uint64_t)1 << (x & 63)) - 1);
+                            A[t] &= A[t] - 1;
+                            const int xh = std::min(ch, ghi[x]);
+                            for (int u = t; u <= xh; ++u) A[u] &= ~Gx[u];
+                            if (lower) continue;
+                            uint32_t first = NO_FIRST;
+                            if (dim_max >= 2)
+                                for (int u = t; u <= xh; ++u) {
+                                    uint64_t v = Lw[u] & Gx[u];
+                                    if (u == t) v &= ~(((uint64_t)2 << (x & 63)) - 1);
+                                    if (!v) continue;
+                                    // e + {x, w1} is critical iff a lune vertex below x is an earlier neighbour of w1
+                                    const int w1 = u * 64 + ctz64(v);
+                                    const uint64_t* Gw = &G[(size_t)w1 * W];
+                                    uint64_t sibling = 0;
+                                    for (int z = cl; z < t && !sibling; ++z) sibling = Lw[z] & Gw[z];
+                                    if (!sibling) sibling = Lw[t] & Gw[t] & (((uint64_t)1 << (x & 63)) - 1);
+                                    first = (uint32_t)w1 << 1 | (sibling ? 1 : 0);
+                                    break;
+                                }
+                            WORK(critical_cells);
+                            found2.push_back({(rank_t)r, {x, 0, 0, first}});
+                        }
+            }
+            // from the next step on, the edge is an earlier one
+            G[(size_t)a * W + (b >> 6)] |= (uint64_t)1 << (b & 63);
+            G[(size_t)b * W + (a >> 6)] |= (uint64_t)1 << (a & 63);
+            glo[a] = std::min(glo[a], b >> 6);
+            ghi[a] = std::max(ghi[a], b >> 6);
+            glo[b] = std::min(glo[b], a >> 6);
+            ghi[b] = std::max(ghi[b], a >> 6);
+            ++gcount[a];
+            ++gcount[b];
+        }
+        lmask = nullptr;
+    }
+
+    // The forward pass with lists, vertex by vertex.
+    void forward_lists() {
         mark.assign(n, 0);
         stamp.assign(n, 0);
         uint32_t dmax = 0;
@@ -752,7 +903,6 @@ struct Engine {
         std::vector<uint32_t> scan_mark(dmax + 1);
         uint64_t* const sw = scan_entry.data();
         uint32_t* const sm = scan_mark.data();
-        step.resize(E + 1);
         const uint32_t* const mk = mark.data();
         // The vertices are taken in the order of a depth-first search that goes to the nearest
         // neighbour not yet taken: the lists that the steps at a vertex read are those of its
@@ -841,21 +991,10 @@ struct Engine {
                 forward_step(ip);
             }
         }
-        PHASE("steps");
-        for (size_t r = 0; r < E; ++r)
-            if (step[r].partner < 0 && !mst[r]) crit_edges.push_back((rank_t)r);
-        // the critical triangles by step (those of a step are together)
-        for (size_t r = 0; r <= E; ++r) step[r].c2 = 0;
-        for (const Found2& f : found2) ++step[f.r + 1].c2;
-        for (size_t r = 0; r < E; ++r) step[r + 1].c2 += step[r].c2;
-        c2.resize(found2.size());
-        for (size_t i = 0; i < found2.size();) {
-            size_t j = i;
-            uint32_t at = step[found2[i].r].c2;
-            while (j < found2.size() && found2[j].r == found2[i].r) c2[at++] = found2[j++].c;
-            i = j;
-        }
-        std::vector<Found2>().swap(found2);
+    }
+
+    // the critical cells in filtration order
+    void finish_forward() {
         if (dim_max >= 2) {
             crit_v[2].reserve(3 * c2.size());
             for (size_t r = 0; r < E; ++r)
@@ -1966,6 +2105,15 @@ int main(int argc, char** argv) {
             const std::string o = argv[++i];
             sweep = o == "never" ? -1 : atoll(o.c_str());
             en.sweep_auto = false;
+        } else if (a == "--bit-rows" && has) {
+            const std::string o = argv[++i];
+            if (o == "auto") en.bit_rows = 0;
+            else if (o == "always") en.bit_rows = 1;
+            else if (o == "never") en.bit_rows = -1;
+            else {
+                fprintf(stderr, "--bit-rows takes auto, always or never\n");
+                return 1;
+            }
         } else if (a == "--ties" && has) {
             const std::string o = argv[++i];
             if (o == "increasing") tie_order = 0;
