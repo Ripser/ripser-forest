@@ -159,9 +159,14 @@ static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #ifndef SWEEP_STEPS
 #define SWEEP_STEPS 32
 #endif
-// With bit rows a column of dimension 1 is continued step by step from SWEEP_AFTER_BITS streams on.
+// With bit rows a column of dimension 1 is continued step by step from SWEEP_AFTER_BITS streams on,
+// and a column of dimension 2 from SWEEP_AFTER_BITS2 streams on (0: as soon as a stream would have
+// to be looked at further).
 #ifndef SWEEP_AFTER_BITS
 #define SWEEP_AFTER_BITS 8
+#endif
+#ifndef SWEEP_AFTER_BITS2
+#define SWEEP_AFTER_BITS2 0
 #endif
 static int tie_order = TIE_ORDER;
 static inline uint32_t tie_hash(uint32_t lo, uint32_t hi) {
@@ -2951,7 +2956,7 @@ struct Engine {
         const int q = dim + 1;
         const size_t ncols = cr.size();
         const bool sweeps = q <= 3 && bits && sweep_after >= 0;
-        const long long after = q == 2 && sweep_auto ? SWEEP_AFTER_BITS : sweep_after;
+        const long long after = !sweep_auto ? sweep_after : q == 2 ? SWEEP_AFTER_BITS : SWEEP_AFTER_BITS2;
         // reduction columns of the columns with a pivot: flattened simplices
         std::vector<int32_t> v_verts;
         std::vector<rank_t> v_rank;
