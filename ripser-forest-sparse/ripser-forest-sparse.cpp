@@ -56,8 +56,9 @@
  edges in order of rank and reads lunes and critical triangles off the rows, dimension 1 is
  reduced with coboundary streams and sweeps on a matrix of bits as in ripser-forest, without
  the critical triangles, and long columns of dimension 2 are continued step by step as well.
- With the rank matrix a stream scans rows of the matrix for the cofacets in the step of its
- simplex and walks the lists by rank of its vertices for the others.
+ With the rank matrix a stream is that of ripser-forest: the cofacets in the step of its simplex
+ come from a scan of rows of the matrix or from a short list, when the stream gets to them, and
+ the others from the lists by rank of its vertices, each walked on its own.
 
  Horizon. Cohomology only looks at cofacets up to the death of each class, and the columns of
  dimension 1 are the edges without a common earlier neighbour outside the spanning forest. A run
@@ -129,6 +130,9 @@ static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #ifndef WITNESS_CAP
 #define WITNESS_CAP 32
 #endif
+#ifndef WITNESS_NR
+#define WITNESS_NR 2
+#endif
 // part of the edges up to the first horizon
 #ifndef HORIZON
 #define HORIZON 0.125
@@ -137,6 +141,8 @@ static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #ifndef MATRIX_POINTS
 #define MATRIX_POINTS 16384
 #endif
+// With the rank matrix, the walk of a list by rank passes at least WALK_MIN entries; for a stream
+// from a stored reduction column WALK_FIRST at first, and twice as many each time.
 #ifndef WALK_MIN
 #define WALK_MIN 64
 #endif
@@ -1906,7 +1912,7 @@ struct Engine {
         uint32_t sbeg, send;  // common neighbours (w << 32 | largest rank) in surv, by increasing w
         uint32_t cur, cend;  // candidates (rank << 32 | w << 3 | i) in cands, where {v[i], w} is the
                              // maximal edge of the cofacet if its rank is above R; cend < cur: not
-                             // found yet. With the rank matrix: the candidates w of the own step.
+                             // found yet
         // With the rank matrix: the next vertex to look at in the own step (-1: the step is done),
         // and for the list by rank of every vertex v[i], which is walked on its own: where the walk
         // has got to; the key (cK, cC) of the next cofacet from this list with its vertex and
@@ -2149,8 +2155,8 @@ struct Engine {
         for (int i = 1; i < nr; ++i) rows[nrows++] = rrow(res[i]);
         const rank_t* rm = rrow(m);
         // the earlier neighbours of m from the nearest on, for a while: one that is joined to the
-        // other vertices as well tends to come early
-        {
+        // other vertices as well tends to come early (up to tetrahedra; above, the scan is shorter)
+        if (nr <= WITNESS_NR) {
             const uint64_t* it = nl.data() + aoff[m];
             const uint64_t* const e = nl.data() + aoff[m + 1];
             int left = WITNESS_CAP;
@@ -2950,6 +2956,7 @@ struct Engine {
                     if (w < 0) continue;  // e + {x} has no children, or all of them have coefficient 0
                 }
                 int32_t tet[4];
+                (void)tet;
                 if (w == m) {
                     // rule 1: the first child of e + {x} has coefficient 1
                     WORK(apparent_reductions);
