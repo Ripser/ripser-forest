@@ -159,6 +159,12 @@ static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #ifndef SWEEP_STEPS
 #define SWEEP_STEPS 32
 #endif
+// The own step of a stream takes its candidates from the earlier edges at a vertex of the maximal
+// edge, in place of a scan of the rows of the rank matrix, if they number less than 1/PREFIX_RATIO
+// of the vertices to scan.
+#ifndef PREFIX_RATIO
+#define PREFIX_RATIO 4
+#endif
 // With bit rows a column of dimension 1 is continued step by step from SWEEP_AFTER_BITS streams on,
 // and a column of dimension 2 from SWEEP_AFTER_BITS2 streams on (0: as soon as a stream would have
 // to be looked at further).
@@ -1901,13 +1907,25 @@ struct Engine {
         uint32_t cur, cend;  // candidates (rank << 32 | w << 3 | i) in cands, where {v[i], w} is the
                              // maximal edge of the cofacet if its rank is above R; cend < cur: not
                              // found yet. With the rank matrix: the candidates w of the own step.
-        uint32_t pos[MAXV];  // with the rank matrix: where the walk of the list of v[i] has got to
-        uint32_t budget;     // and the number of list entries that a walk passes at least
+        // With the rank matrix: the next vertex to look at in the own step (-1: the step is done),
+        // and for the list by rank of every vertex v[i], which is walked on its own: where the walk
+        // has got to; the key (cK, cC) of the next cofacet from this list with its vertex and
+        // type, or with cC < 0 a lower bound cK for its rank (RINF: none is left); and the
+        // number of entries that the next walk passes at least.
+        int32_t g1;
+        uint32_t pos[MAXV];
+        rank_t cK[MAXV];
+        index_t cC[MAXV];
+        int32_t cw[MAXV];
+        uint8_t ct[MAXV];
+        uint16_t st[MAXV];
+        int8_t hsrc;  // the list that the head comes from
         rank_t hK;           // head: its key, or a lower bound if hC < 0 (RINF: none)
         index_t hC;
         int32_t hw;
         uint8_t ht;
     };
+    std::vector<int32_t> own_buf;  // candidates of an own step
     std::vector<Stream> pool;
     size_t npool = 0;
     std::vector<uint64_t> cands, surv;
@@ -2067,13 +2085,15 @@ struct Engine {
     // ---- with the rank matrix ----
     // The vertices y in [lo, hi) with rows[j][y] < K for all j < k, in increasing order: f(y) is
     // called for each, and the scan stops when it returns true.
-    template <class F> inline void scan_rows(const rank_t* const* rows, int k, int lo, int hi, rank_t K, F&& f) const {
+    template <class F>
+    inline void scan_rows(const rank_t* const* rows, int k, int lo, int hi, rank_t K, F&& f, const rank_t* not_in = nullptr) const {
 #if defined(__SSE2__) && !defined(NO_SIMD)
         const __m128i kv = _mm_set1_epi32(K);
         for (int y = lo; y < hi; y += 4) {
             __m128i m = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(rows[0] + y)), kv);
             for (int j = 1; j < k; ++j)
                 m = _mm_and_si128(m, _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(rows[j] + y)), kv));
+            if (not_in) m = _mm_andnot_si128(_mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(not_in + y)), kv), m);
             int mask = _mm_movemask_ps(_mm_castsi128_ps(m));
             if (y + 4 > hi) mask &= (1 << (hi - y)) - 1;
             for (; mask; mask &= mask - 1)
@@ -2081,7 +2101,7 @@ struct Engine {
         }
 #else
         for (int y = lo; y < hi; ++y) {
-            bool all = true;
+            bool all = !not_in || not_in[y] >= K;
             for (int j = 0; j < k && all; ++j) all = rows[j][y] < K;
             if (all && f(y)) return;
         }
@@ -2090,83 +2110,44 @@ struct Engine {
     // The cofacets of rho in its own step: the vertices w that are joined to all vertices of rho
     // by edges earlier than R, in increasing order, at [sbeg, cend) in cands. Those above ap are
     // the candidates.
-    void own_step(Stream& s) {
+    // The rank at which the list by rank of v goes on from pos. At the end of the sorted list this
+    // is the number E of sorted edges, a lower bound, if v has edges beyond the horizon, and RINF
+    // if not.
+    inline rank_t list_head(int v, uint32_t pos) const {
+        if (pos < aoff[v + 1]) return (rank_t)(nl[pos] >> 32);
+        return lazy && open_at(v) ? (rank_t)E : RINF;
+    }
+    // the head of the stream from its lists: the smallest key, where a lower bound comes before
+    // the cofacets of its rank
+    inline void refresh(Stream& s) const {
+        int src = 0;
+        for (int i = 1; i < s.q; ++i)
+            if (key_less(s.cK[i], s.cC[i], s.cK[src], s.cC[src])) src = i;
+        s.hK = s.cK[src], s.hC = s.cC[src], s.hw = s.cw[src], s.ht = s.ct[src];
+        s.hsrc = (int8_t)src;
+    }
+    // The type of the cofacet with maximal edge {eu, ev} of rank K and the other vertices
+    // res[0] < ... < res[nr - 1]. Let m = res[0], and p the partner of the maximal edge, which is
+    // at most m. The cofacet is lower iff some vertex below m is joined to all its vertices by
+    // edges earlier than K, and otherwise upper iff no vertex below m is joined so to all its
+    // vertices except m.
+    inline CellType classify_matrix(const int32_t* res, int nr, rank_t K, int eu, int ev) const {
+        const int m = res[0], p = partner_of(K);
+        if (p == m) return UPPER;
+        bool pin = true;  // p is joined to all vertices except m
+        for (int i = 1; i < nr; ++i) pin = pin && rrow(res[i])[p] < K;
+        if (pin && rrow(m)[p] < K) return LOWER;
+        return classify_search(res, nr, K, eu, ev, p, pin);
+    }
+    // the rest of classify_matrix: p is not joined to all vertices
+    CellType classify_search(const int32_t* res, int nr, rank_t K, int eu, int ev, int p, bool pin) const {
+        const int m = res[0];
         const rank_t* rows[MAXV];
-        for (int i = 0; i < s.q; ++i) rows[i] = rrow(s.v[i]);
-        if (cands.size() < ncands + (size_t)n) cands.resize(std::max(ncands + (size_t)n, 2 * cands.size()));
-        uint64_t* cp = cands.data() + ncands;
-        s.sbeg = s.cur = (uint32_t)ncands;
-        const int ap = s.ap;
-        scan_rows(rows, s.q, 0, n, s.R, [&](int w) {
-            *cp++ = (uint64_t)w;
-            s.cur += w <= ap;
-            return false;
-        });
-        ncands = cp - cands.data();
-        s.cend = (uint32_t)ncands;
-        WORK_ADD(candidates, s.cend - s.cur);
-    }
-    // The type of the cofacet rho + {w} in the step of rho, which has the rank K = R. A vertex
-    // that is joined to all its vertices by earlier edges is one of the vertices found by
-    // own_step and an earlier neighbour of w.
-    CellType classify_own(const Stream& s, int w, const int32_t* tau) const {
-        const rank_t K = s.R;
-        const int eu = elo[K], ev = ehi[K];
-        int mr = -1;  // the smallest vertex of rho outside its maximal edge (none if rho is an edge)
-        for (int i = 0; i < s.q && mr < 0; ++i)
-            if (s.v[i] != eu && s.v[i] != ev) mr = s.v[i];
-        if (mr < 0) mr = std::numeric_limits<int>::max();
-        const int m = std::min(mr, w);
-        const rank_t* rw = rrow(w);
-        bool any = false;
-        for (uint32_t i = s.sbeg; i < s.cend && (int)cands[i] < m; ++i) {
-            any = true;
-            if (rw[cands[i]] < K) return LOWER;
-        }
-        if (m == w) return any ? CRITICAL : UPPER;  // without m it is rho
-        return classify_matrix(tau, s.q + 1, K, eu, ev);
-    }
-    // the rank at which the walk of the lists goes on (RINF: nowhere). With the horizon: if the
-    // sorted parts of the lists are at their ends and some vertex has edges beyond the horizon,
-    // the number E of sorted edges is a lower bound, and no list is named.
-    inline rank_t next_walk(const Stream& s, int* which = nullptr) const {
-        rank_t K = RINF;
-        bool open = false;
-        for (int i = 0; i < s.q; ++i)
-            if (s.pos[i] < aoff[s.v[i] + 1]) {
-                const rank_t r = (rank_t)(nl[s.pos[i]] >> 32);
-                if (r < K) {
-                    K = r;
-                    if (which) *which = i;
-                }
-            } else if (lazy && open_at(s.v[i]))
-                open = true;
-        return K == RINF && open ? (rank_t)E : K;
-    }
-    // The type of the cofacet tau (k sorted vertices) with maximal edge {eu, ev} of rank K. Let m
-    // be the smallest vertex of tau outside the maximal edge, and p the partner of that edge, which
-    // is at most m. tau is lower iff some vertex below m is joined to all vertices of tau by edges
-    // earlier than K, and otherwise upper iff no vertex below m is joined so to all vertices of tau
-    // except m.
-    CellType classify_matrix(const int32_t* tau, int k, rank_t K, int eu, int ev) const {
-        const rank_t* rows[MAXV];
-        int nrows = 0, m = -1;
-        const int p = partner_of(K);
-        bool pin = true;  // p is joined to all vertices of tau except m
+        int nrows = 0;
         rows[nrows++] = rrow(eu);
         rows[nrows++] = rrow(ev);
-        for (int i = 0; i < k; ++i) {
-            if (tau[i] == eu || tau[i] == ev) continue;
-            if (m < 0) {
-                m = tau[i];
-                continue;
-            }
-            rows[nrows++] = rrow(tau[i]);
-            pin = pin && rows[nrows - 1][p] < K;
-        }
-        if (p == m) return UPPER;
+        for (int i = 1; i < nr; ++i) rows[nrows++] = rrow(res[i]);
         const rank_t* rm = rrow(m);
-        if (pin && rm[p] < K) return LOWER;
         // the earlier neighbours of m from the nearest on, for a while: one that is joined to the
         // other vertices as well tends to come early
         {
@@ -2190,58 +2171,181 @@ struct Engine {
         });
         return child ? LOWER : sibling ? CRITICAL : UPPER;
     }
-    // refine() with the rank matrix: first the candidates of the own step, then the lists by rank
-    // A walk goes on beyond the bound until it has passed a number of list entries (WALK_MIN; for a
-    // stream from a stored reduction column WALK_FIRST at first, and twice as many each time), so
-    // that a stream does not return to the heap after every few entries. A head found beyond the
-    // bound is exact.
-    void refine_matrix(Stream& s, rank_t bound) {
-        const int q = s.q;
-        int32_t tau[MAXV];
-        uint32_t left = s.budget;
-        s.budget = std::min<uint32_t>(2 * s.budget, WALK_MIN);
-        for (;;) {
-            rank_t K;
-            int w, imax = -1;
-            if (s.cur < s.cend) {
-                K = s.R;
-                if (K > bound) break;
-                w = (int)cands[s.cur++];
-            } else {
-                K = next_walk(s, &imax);
-                if (K == RINF) {
-                    s.hK = RINF;
-                    return;
-                }
-                if (imax < 0) break;  // at the horizon
-                if (K > bound && !left) break;
-                left -= left != 0;
-                w = (int)(uint32_t)nl[s.pos[imax]++];
-                // a cofacet with this maximal edge iff the other edges from w to rho are earlier
-                bool cofacet = true;
-                const rank_t* rw = rrow(w);
-                for (int j = 0; j < q && cofacet; ++j) cofacet = j == imax || rw[s.v[j]] < K;
-                if (!cofacet) continue;
-            }
-            with_vertex(s.v, q, w, tau);
-            const int eu = imax < 0 ? elo[K] : std::min(s.v[imax], w), ev = imax < 0 ? ehi[K] : std::max(s.v[imax], w);
-            const index_t C = imax < 0 ? res_index(tau, q + 1, eu, ev) : res_index(s.v, q, s.v[imax], -1);
-            if (K == s.sK && C <= s.sC) continue;
-            // in the own step: with ap an earlier neighbour of w, the cofacet has the child obtained by adding ap
-            const CellType t = imax < 0 ? classify_own(s, w, tau) : classify_matrix(tau, q + 1, K, eu, ev);
+    // the index of a simplex in its step: that of its vertices outside the maximal edge
+    inline index_t res_index_of(const int32_t* res, int nr) const {
+        index_t c = 0;
+        for (int i = 0; i < nr; ++i) c += B(res[i], i + 1);
+        return c;
+    }
 #ifndef NDEBUG
-            assert(brute_key(tau, q + 1) == K && brute_type(tau, q + 1) == t);
+    // the vertices res, eu and ev have the key rank K and the type t
+    void dbg_check_type(const int32_t* res, int nr, int eu, int ev, rank_t K, CellType t) const {
+        int32_t tau[MAXV];
+        int k = 0;
+        for (int i = 0; i < nr; ++i) tau[k++] = res[i];
+        tau[k++] = eu;
+        tau[k++] = ev;
+        std::sort(tau, tau + k);
+        assert(brute_key(tau, k) == K && brute_type(tau, k) == t);
+    }
+#endif
+    // The cofacets rho + {w} in the step of rho, where w is joined to all vertices of rho by edges
+    // earlier than R, by increasing w from s.g1 on. They are looked for only when the stream gets
+    // to them: the rows of the vertices of rho are scanned up to the first cofacet above the
+    // floor that is not lower, which becomes the head. A vertex w that is joined by an earlier
+    // edge to a vertex f below it that is joined so to all vertices of rho gives a lower cofacet;
+    // f is the vertex ap of a lower rho, or the partner of an edge rho. Returns false if the step
+    // has no such cofacet left.
+    bool own_next(Stream& s) {
+        const int q = s.q;
+        const rank_t R = s.R;
+        const int eu = elo[R], ev = ehi[R];
+        const rank_t* rows[MAXV];
+        int32_t rs[MAXV], res[MAXV];
+        int nrs = 0;
+        for (int i = 0; i < q; ++i) {
+            rows[i] = rrow(s.v[i]);
+            if (s.v[i] != eu && s.v[i] != ev) rs[nrs++] = s.v[i];
+        }
+        const int f = s.ap >= 0 ? s.ap : q == 2 ? partner_of(R) : -1;
+        const rank_t* rf = f >= 0 ? rrow(f) : nullptr;
+        bool found = false;
+        // (assertion builds take the vertices joined to f as well, to check that they give lower cofacets)
+#ifdef NDEBUG
+        const rank_t* const not_in = rf;
+#else
+        const rank_t* const not_in = nullptr;
+#endif
+        // w is the next vertex joined to all vertices of rho by earlier edges (and not to f)
+        auto take = [&](int w) {
+            WORK(candidates);
+            // the vertices of rho outside its maximal edge, with w
+            int k = 0;
+            for (int j = 0; j < nrs; ++j) {
+                if (k == j && w < rs[j]) res[k++] = w;
+                res[k++] = rs[j];
+            }
+            if (k == nrs) res[k++] = w;
+#ifndef NDEBUG
+            if (rf && rf[w] < R) {
+                assert(w > f);
+                dbg_check_type(res, nrs + 1, eu, ev, R, LOWER);
+                return false;
+            }
+#endif
+            const CellType t = classify_matrix(res, nrs + 1, R, eu, ev);
+#ifndef NDEBUG
+            dbg_check_type(res, nrs + 1, eu, ev, R, t);
+#endif
+            if (t == LOWER) {
+                WORK(lower_skipped);
+                return false;
+            }
+            const index_t C = res_index_of(res, nrs + 1);
+            if (R == s.sK && C <= s.sC) return false;
+            s.hK = R, s.hC = C, s.hw = w, s.ht = t;
+            s.g1 = w + 1;
+            return found = true;
+        };
+        // These vertices are among the earlier neighbours of both vertices of the maximal edge. If
+        // one of them has few earlier edges, they are taken from its list and sorted.
+        const uint32_t la = epos.empty() ? (uint32_t)n : epos[2 * (size_t)R], lb = epos.empty() ? (uint32_t)n : epos[2 * (size_t)R + 1];
+        if ((uint64_t)std::min(la, lb) * PREFIX_RATIO < (uint64_t)(n - s.g1)) {
+            const int v = la <= lb ? eu : ev;
+            const rank_t* ro = rrow(la <= lb ? ev : eu);
+            const rank_t* rr[MAXV];
+            for (int j = 0; j < nrs; ++j) rr[j] = rrow(rs[j]);
+            own_buf.clear();
+            const uint64_t* it = nl.data() + aoff[v];
+            for (const uint64_t* const e = it + std::min(la, lb); it < e; ++it) {
+                const int x = (int)(uint32_t)*it;
+                if (x < s.g1 || ro[x] >= R || (not_in && not_in[x] < R)) continue;
+                bool in = true;
+                for (int j = 0; j < nrs && in; ++j) in = rr[j][x] < R;
+                if (in) own_buf.push_back(x);
+            }
+            std::sort(own_buf.begin(), own_buf.end());
+            for (size_t i = 0; i < own_buf.size() && !take(own_buf[i]); ++i) {
+            }
+        } else
+            scan_rows(rows, q, s.g1, n, R, take, not_in);
+        if (!found) s.g1 = -1;
+        return found;
+    }
+    // refine() with the rank matrix: first the own step, then the lists by rank of the vertices of
+    // rho. Every list is walked on its own, as far as the bound and not beyond a cofacet that
+    // another list of the stream has found; a list that has not found its next cofacet keeps the
+    // rank of its next entry as a lower bound.
+    void refine_matrix(Stream& s, rank_t bound) {
+        if (s.g1 >= 0) {
+            if (s.R > bound) {
+                s.hK = s.R;
+                s.hC = -1;
+                return;
+            }
+            if (own_next(s)) return;
+        }
+        const int q = s.q;
+        for (int i = 0; i < q; ++i)
+            if (s.cC[i] >= 0) bound = std::min(bound, s.cK[i]);
+        for (int i = 0; i < q; ++i)
+            if (s.cC[i] < 0 && s.cK[i] <= bound) switch (q) {
+                case 2: walk_list<2>(s, i, bound); break;
+                case 3: walk_list<3>(s, i, bound); break;
+                case 4: walk_list<4>(s, i, bound); break;
+                default: walk_list<0>(s, i, bound);
+                }
+        refresh(s);
+    }
+    // The walk of the list by rank of v[i], for a simplex with Q vertices (0: any number), so that
+    // the loops over the other vertices unroll. An entry w of rank K gives a cofacet with the
+    // maximal edge {v[i], w} iff the ranks from w to the other vertices are below K. The walk ends
+    // at the first such cofacet above the floor that is not lower, or beyond the bound; it goes
+    // on beyond the bound until it has passed a number of entries (WALK_MIN; for a stream from a
+    // stored reduction column WALK_FIRST at first, and twice as many each time), so that a stream
+    // does not return to the heap after every few entries.
+    template <int Q> void walk_list(Stream& s, int i, rank_t bound) {
+        const int q = Q ? Q : s.q;
+        const int v = s.v[i];
+        uint32_t pos = s.pos[i];
+        const uint32_t end = aoff[v + 1];
+        if (pos < end) bound = std::max(bound, (rank_t)(nl[std::min(pos + s.st[i], end - 1)] >> 32));
+        s.st[i] = (uint16_t)std::min<uint32_t>(2 * s.st[i], WALK_MIN);
+        const rank_t* rr[MAXV];
+        int32_t res[MAXV];
+        for (int j = 0, k = 0; j < q; ++j)
+            if (j != i) rr[k] = rrow(s.v[j]), res[k++] = s.v[j];
+        for (; pos < end; ++pos) {
+            const uint64_t x = nl[pos];
+            const rank_t K = (rank_t)(x >> 32);
+            if (K > bound) {
+                s.pos[i] = pos;
+                s.cK[i] = K;
+                s.cC[i] = -1;
+                return;
+            }
+            const int w = (int)(uint32_t)x;
+            bool cofacet = true;
+            for (int j = 0; j < q - 1; ++j) cofacet &= rr[j][w] < K;
+            if (!cofacet) continue;
+            WORK(candidates);
+            const CellType t = classify_matrix(res, q - 1, K, std::min(v, w), std::max(v, w));
+#ifndef NDEBUG
+            dbg_check_type(res, q - 1, v, w, K, t);
 #endif
             if (t == LOWER) {
                 WORK(lower_skipped);
                 continue;
             }
-            s.hK = K, s.hC = C, s.hw = w, s.ht = t;
+            const index_t C = res_index_of(res, q - 1);
+            if (K == s.sK && C <= s.sC) continue;
+            s.pos[i] = pos + 1;
+            s.cK[i] = K, s.cC[i] = C, s.cw[i] = w, s.ct[i] = (uint8_t)t;
             return;
         }
-        // the next candidate lies beyond the bound: its rank is a lower bound
-        s.hK = s.cur < s.cend ? s.R : next_walk(s);
-        s.hC = -1;
+        s.pos[i] = end;
+        s.cK[i] = list_head(v, end);
+        s.cC[i] = -1;
     }
 
     // The head of s is a lower bound: classify the candidates with rank <= bound until an upper
@@ -2283,9 +2387,18 @@ struct Engine {
     }
     // the head of s has been used: the next candidate gives a lower bound
     inline void consume(Stream& s) const {
-        s.hC = -1;
-        if (!rmat.empty()) s.hK = s.cur < s.cend ? s.R : next_walk(s);
-        else s.hK = s.cur < s.cend ? (rank_t)(cands[s.cur] >> 32) : RINF;
+        if (rmat.empty()) {
+            s.hC = -1;
+            s.hK = s.cur < s.cend ? (rank_t)(cands[s.cur] >> 32) : RINF;
+        } else if (s.g1 >= 0) {
+            s.hK = s.R;  // the own step goes on
+            s.hC = -1;
+        } else {
+            const int i = s.hsrc;
+            s.cK[i] = list_head(s.v[i], s.pos[i]);
+            s.cC[i] = -1;
+            refresh(s);
+        }
     }
     // first rank >= lb among the edges at v
     inline rank_t next_rank(int v, rank_t lb) const {
@@ -2307,12 +2420,18 @@ struct Engine {
         s.cur = 1, s.cend = 0;
         if (!rmat.empty()) {
             s.cur = s.cend = 0;
-            s.budget = sK > R ? WALK_FIRST : WALK_MIN;
-            if (sK <= R && partner_of(R) >= 0) own_step(s);
+            // the own step has cofacets only if the maximal edge has a partner, and those of an
+            // apparent facet of rho + {ap} that are not lower come after ap
+            s.g1 = sK <= R && partner_of(R) >= 0 ? ap + 1 : -1;
             const uint64_t lb = (uint64_t)std::max<rank_t>(sK, R + 1) << 32;
-            for (int i = 0; i < q; ++i)
+            for (int i = 0; i < q; ++i) {
                 s.pos[i] = (uint32_t)(std::lower_bound(nl.data() + aoff[v[i]], nl.data() + aoff[v[i] + 1], lb) - nl.data());
-            consume(s);
+                s.cK[i] = list_head(v[i], s.pos[i]);
+                s.cC[i] = -1;
+                s.st[i] = sK > R ? WALK_FIRST : WALK_MIN;
+            }
+            if (s.g1 >= 0) s.hK = R, s.hC = -1;
+            else refresh(s);
         } else if (sK <= R && step[R].partner >= 0) {
             materialize(s);
             consume(s);
@@ -3208,7 +3327,7 @@ struct Engine {
             out.buf.resize(mark);
             crit_limit = cr.size();
             restart = false;
-            reduce_dimension(1, cv, cr, std::vector<uint32_t>(cr.size(), NO_FIRST), cleared, pivots);
+            reduce_dimension(1, cv, cr, std::vector<uint32_t>(cr.size(), uint32_t(NO_FIRST)), cleared, pivots);
 #ifdef PHASE_TIMES
             fprintf(stderr, "PHASE horizon: %zu of %zu edges, %zu columns%s\n", E, Etot, cr.size(), restart ? ", stopped" : "");
 #endif
@@ -3254,7 +3373,7 @@ struct Engine {
             std::vector<int32_t> cv(2 * crit_edges.size());
             for (size_t i = 0; i < crit_edges.size(); ++i) cv[2 * i] = elo[crit_edges[i]], cv[2 * i + 1] = ehi[crit_edges[i]];
             cleared.init(0);
-            reduce_dimension(1, cv, crit_edges, std::vector<uint32_t>(crit_edges.size(), NO_FIRST), cleared, pivots);
+            reduce_dimension(1, cv, crit_edges, std::vector<uint32_t>(crit_edges.size(), uint32_t(NO_FIRST)), cleared, pivots);
         } else {
             build_coboundaries();
             PHASE("coboundaries");
