@@ -18,7 +18,8 @@ brute-force computation.
 
 Usage: python3 -I check-sparse.py SPARSE_BINARY RIPSER_BINARY [cases] [seed]
 Extra arguments for ripser-forest-sparse (for example --sweep 0 or --ties random) can be given
-in SPARSE_ARGS, and DIM=k fixes the homology dimension.
+in SPARSE_ARGS, DIM=k fixes the homology dimension, and MODE=binary gives every input as a matrix
+(the horizon of runs up to dimension 1 needs one).
 """
 from pathlib import Path
 import os, re, struct, subprocess, sys, tempfile
@@ -95,6 +96,7 @@ for i in range(cases):
     dim = int(os.environ.get('DIM', dim))
     off = D[np.tril_indices(n, -1)]
     mode = ['binary', 'sparse', 'point-cloud' if P is not None else 'binary'][int(rng.integers(0, 3))]
+    mode = os.environ.get('MODE', mode)
     thr = float(np.quantile(off, float(rng.choice([0.05, 0.15, 0.3, 0.5, 0.8, 1.0]))))
     if mode == 'binary':
         off.astype('<f4').tofile(tmp)

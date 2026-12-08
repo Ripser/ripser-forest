@@ -1,10 +1,11 @@
 /*
- ripser-forest-sparse: ripser-forest for sparse inputs. The algorithm is that of
- ../ripser-forest (Ripser's cohomology algorithm restricted to the critical cells of the
- generation forest of the edge-lexicographic order, F2 coefficients); the data structures are
- different. Nothing here is indexed by pairs of vertices: memory and time are governed by the
- number of edges up to the threshold and by the degrees of the vertices. Input: a distance
- matrix with a threshold, a list of edges, or a point cloud with a threshold.
+ ripser-forest-sparse: ripser-forest with data structures that follow the density of the
+ graph. The algorithm is that of ../ripser-forest (Ripser's cohomology algorithm restricted to
+ the critical cells of the generation forest of the edge-lexicographic order, F2 coefficients).
+ On a sparse graph nothing here is indexed by pairs of vertices: memory and time are governed by
+ the number of edges up to the threshold and by the degrees of the vertices. On a dense graph
+ the program adds rows of bits and a matrix of ranks (last paragraph). Input: a distance matrix,
+ a list of edges, or a point cloud, with or without a threshold.
 
  Order. As in ripser-forest: edges are ranked by (length, CNS index), with --ties decreasing,
  random or lexicographic for other orders of equal lengths. The lune of an edge e = {a, b}
@@ -48,6 +49,24 @@
  are needed): a stream first has a lower bound from the ranks of the edges at its vertices;
  when that is reached, the common neighbours of its vertices are collected from their lists and
  sorted by the key of their cofacets, and each is classified when it becomes the head.
+
+ Dense graphs. With E edges on n vertices, the graph of the earlier edges is also kept as n rows
+ of n bits if 128 * E >= n * n, and the ranks of all pairs as a matrix if 8 * E >= n * n; each
+ is then no larger than the lists it stands next to. With bit rows the forward pass takes the
+ edges in order of rank and reads lunes and critical triangles off the rows, dimension 1 is
+ reduced with coboundary streams and sweeps on a matrix of bits as in ripser-forest, without
+ the critical triangles, and long columns of dimension 2 are continued step by step as well.
+ With the rank matrix a stream scans rows of the matrix for the cofacets in the step of its
+ simplex and walks the lists by rank of its vertices for the others.
+
+ Horizon. Cohomology only looks at cofacets up to the death of each class, and the columns of
+ dimension 1 are the edges without a common earlier neighbour outside the spanning forest. A run
+ up to dimension 1 on a distance matrix with bit rows and the rank matrix therefore sorts,
+ lists and ranks the edges only up to a horizon (an eighth of the edges at first), which moves
+ on when a coboundary stream or a sweep reaches it. After the reduction every edge beyond the
+ final horizon is shown to have a common earlier neighbour; otherwise the horizon moves behind
+ that edge, and the dimension is reduced again. The README has the details and the
+ measurements.
 */
 
 #include <algorithm>
@@ -110,7 +129,7 @@ static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #ifndef WITNESS_CAP
 #define WITNESS_CAP 32
 #endif
-// part of the edges that a run up to dimension 1 without a threshold takes at first
+// part of the edges up to the first horizon
 #ifndef HORIZON
 #define HORIZON 0.125
 #endif
@@ -140,6 +159,10 @@ static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #ifndef SWEEP_STEPS
 #define SWEEP_STEPS 32
 #endif
+// With bit rows a column of dimension 1 is continued step by step from SWEEP_AFTER_BITS streams on.
+#ifndef SWEEP_AFTER_BITS
+#define SWEEP_AFTER_BITS 8
+#endif
 static int tie_order = TIE_ORDER;
 static inline uint32_t tie_hash(uint32_t lo, uint32_t hi) {
     uint64_t z = ((uint64_t)hi << 32 | lo) + 0x9e3779b97f4a7c15ull;
@@ -155,17 +178,19 @@ struct Work {
     unsigned long long columns = 0, streams = 0, heads = 0, lower_skipped = 0, merged = 0, materialized = 0,
                        candidates = 0, apparent_reductions = 0, collisions = 0, readds = 0, pairs = 0,
                        classify_scans = 0, critical_cells = 0, emergent = 0, sweeps = 0, sweep_steps = 0, sweep_tests = 0,
-                       sweep_flips = 0, lune_merged = 0, lune_vertices = 0, attention = 0, rows = 0;
+                       sweep_flips = 0, lune_merged = 0, lune_vertices = 0, attention = 0, rows = 0, horizon_moves = 0,
+                       horizon_restarts = 0, horizon_beyond = 0;
     ~Work() {
         fprintf(stderr,
                 "WORK {\"columns\":%llu,\"streams\":%llu,\"heads\":%llu,\"lower_skipped\":%llu,\"merged\":%llu,"
                 "\"materialized\":%llu,\"candidates\":%llu,\"apparent_reductions\":%llu,\"collisions\":%llu,"
                 "\"readds\":%llu,\"pairs\":%llu,\"classify_scans\":%llu,\"critical_cells\":%llu,\"emergent\":%llu,\"sweeps\":%llu,"
                 "\"sweep_steps\":%llu,\"sweep_tests\":%llu,\"sweep_flips\":%llu,\"lune_merged\":%llu,"
-                "\"lune_vertices\":%llu,\"attention\":%llu,\"rows\":%llu}\n",
+                "\"lune_vertices\":%llu,\"attention\":%llu,\"rows\":%llu,\"horizon_moves\":%llu,"
+                "\"horizon_restarts\":%llu,\"horizon_beyond\":%llu}\n",
                 columns, streams, heads, lower_skipped, merged, materialized, candidates, apparent_reductions,
                 collisions, readds, pairs, classify_scans, critical_cells, emergent, sweeps, sweep_steps, sweep_tests,
-                sweep_flips, lune_merged, lune_vertices, attention, rows);
+                sweep_flips, lune_merged, lune_vertices, attention, rows, horizon_moves, horizon_restarts, horizon_beyond);
     }
 } work;
 #else
@@ -312,17 +337,37 @@ struct Engine {
     long long sweep_after = SWEEP_AFTER;
     bool sweep_auto = true;
     int components = 0;      // of the graph
-    size_t essential1 = 0;   // columns of dimension 1 without a pivot
-    bool attempt = false;    // a run on the shortest edges: it ends at the first such column
-    // Bit rows. If the graph has at least one edge for every 128 pairs of points, that is, one
-    // neighbour per word of a row of n bits on average, the graph of the earlier edges is also
-    // kept as a matrix of bits (n * n / 8 bytes, which is then no more than the lists by rank).
+    // Horizon (runs up to dimension 1 on a distance matrix, with bit rows and the rank matrix).
+    // Cohomology only looks at cofacets up to the death of each class, so the edges are sorted,
+    // ranked, listed and entered into the rows only up to a horizon, which moves on when a
+    // coboundary stream or a sweep reaches it. The lengths are put into buckets by their keys, and
+    // the sorted part always consists of whole buckets, so that it never separates equal lengths.
+    // An edge beyond the horizon has the rank RINF in the rank matrix.
+    const value_t* dist = nullptr;  // the lower triangle of the distance matrix
+    bool lazy = false;
+    double horizon0 = HORIZON;      // the part of the edges up to the first horizon
+    size_t Etot = 0;                // edges up to the threshold
+    uint32_t bmin = 0;              // bucket of the key k: (k - bmin) >> bshift, within [0, NB)
+    int bshift = 0, NB = 1, bdone = 0;
+    std::vector<uint32_t> bstart;   // about the number of edges in the buckets below b (NB + 1 entries)
+    std::vector<uint32_t> deg_tot;  // number of edges up to the threshold at each vertex
+    std::vector<int32_t> uf;        // the components of the graph of the sorted edges
+    hvec<int32_t> hpartner;         // the partners of the edges (in place of step, which holds more)
+    // the partner of the edge of rank K (for the code that runs with the horizon as well)
+    inline int partner_of(rank_t K) const { return lazy ? hpartner[K] : step[K].partner; }
+    // A column of dimension 1 that appears while the horizon moves comes before the columns that
+    // have been reduced so far: the reduction stops and starts over.
+    size_t crit_limit = std::numeric_limits<size_t>::max();
+    bool restart = false;
+    // Bit rows. If 128 * E >= n * n, that is, if a vertex has one neighbour per word of a row of n
+    // bits on average, the graph of the earlier edges is also kept as a matrix of bits
+    // (n * n / 8 bytes, which is then no more than the lists by rank).
     // Row v of G holds the first gcount[v] entries of the list of v by rank; glo[v]..ghi[v] are
     // the words that have ever been nonzero.
-    // Rank matrix. If at least one pair of points in eight is an edge, runs above dimension 1
-    // also keep the ranks of all pairs in a matrix (4 * n * n bytes, which is then no more than
-    // the two lists; RINF where there is no edge), and the coboundary streams walk the lists by
-    // rank and look the other ranks up.
+    // Rank matrix. If 8 * E >= n * n, that is, if at least one pair of points in four is an edge,
+    // the ranks of all pairs are also kept in a matrix (4 * n * n bytes, which is then no more
+    // than the lists by rank and by neighbour; RINF where there is no edge), and the coboundary
+    // streams walk the lists by rank and look the other ranks up.
     int rank_matrix = 0;  // --rank-matrix: 0 by the rule above, 1 always, -1 never
     hvec<rank_t> rmat;
     inline const rank_t* rrow(int v) const { return rmat.data() + (size_t)v * n; }
@@ -330,7 +375,7 @@ struct Engine {
     bool bits = false, use_matrix = false;
     int W = 0;         // words of a row
     std::vector<uint64_t> G;
-    hvec<uint32_t> epos;  // with bit rows: where the edge of rank r stands in nl, for its smaller and its larger vertex
+    hvec<uint32_t> epos;  // with bit rows: the number of earlier edges at the smaller and at the larger vertex of the edge of rank r
     std::vector<uint32_t> gcount;
     std::vector<int32_t> glo, ghi;
 
@@ -423,10 +468,12 @@ struct Engine {
     }
     std::vector<std::vector<Expect>> dbg_list;
     std::vector<size_t> dbg_pos;
+    std::vector<std::pair<rank_t, index_t>> dbg_floor;  // the last key that each stream has delivered
     void dbg_init(int id, const int32_t* v, int q, rank_t sK, index_t sC) {
-        if ((int)dbg_list.size() <= id) dbg_list.resize(id + 1), dbg_pos.resize(id + 1);
+        if ((int)dbg_list.size() <= id) dbg_list.resize(id + 1), dbg_pos.resize(id + 1), dbg_floor.resize(id + 1);
         dbg_list[id] = brute_coboundary(v, q, sK, sC);
         dbg_pos[id] = 0;
+        dbg_floor[id] = std::make_pair(sK, sC);
     }
     // the head (hK, hC) of stream id: an exact head is the next expected cofacet, a lower bound
     // does not exceed it, and an exhausted stream has none left
@@ -441,6 +488,7 @@ struct Engine {
         dbg_head(id, hK, hC);
         assert(hC >= 0 && dbg_list[id][dbg_pos[id]].t == t);
         ++dbg_pos[id];
+        dbg_floor[id] = std::make_pair(hK, hC);
     }
 #endif
 
@@ -467,7 +515,7 @@ struct Engine {
     // ------------------------------------------------------------------
     // raw: the edges up to the threshold, each pair of vertices at most once unless duplicates
     // is set; cns_sorted: they come by increasing hi and then lo
-    void set_edges(std::vector<RawEdge>& raw, bool cns_sorted) {
+    void sort_raw(std::vector<RawEdge>& raw, bool cns_sorted) const {
         std::vector<RawEdge> tmp;
         // stable counting sort by a vertex
         auto by_vertex = [&](bool hi) {
@@ -516,6 +564,16 @@ struct Engine {
         else if (tie_order == 3) by_vertex(false);
         else if (tie_order == 2) by_key(true);
         if (!raw.empty()) by_key(false);
+    }
+    // bit rows and the rank matrix, by the number of edges
+    void choose_structures(size_t edges) {
+        bits = bit_rows > 0 || (bit_rows == 0 && (uint64_t)128 * edges >= (uint64_t)n * n);
+        // The streams of dimension 1 with bit rows and those above dimension 1 look up ranks: in
+        // the rank matrix, or else in the lists by neighbour.
+        use_matrix = (dim_max >= 2 || bits) && (rank_matrix > 0 || (rank_matrix == 0 && (uint64_t)8 * edges >= (uint64_t)n * n));
+    }
+    void set_edges(std::vector<RawEdge>& raw, bool cns_sorted) {
+        sort_raw(raw, cns_sorted);
         E = raw.size();
         elo.resize(E);
         ehi.resize(E);
@@ -529,13 +587,9 @@ struct Engine {
             ++aoff[raw[r].hi + 2];
         }
         std::vector<RawEdge>().swap(raw);
-        std::vector<RawEdge>().swap(tmp);
         // lists: filled in order of rank, then sorted by neighbour
         for (int v = 0; v < n; ++v) aoff[v + 2] += aoff[v + 1];
-        bits = bit_rows > 0 || (bit_rows == 0 && (uint64_t)128 * E >= (uint64_t)n * n);
-        // The streams of dimension 1 with bit rows and those above dimension 1 look up ranks: in
-        // the rank matrix, or else in the lists by neighbour.
-        use_matrix = (dim_max >= 2 || bits) && (rank_matrix > 0 || (rank_matrix == 0 && (uint64_t)8 * E >= (uint64_t)n * n));
+        choose_structures(E);
 #ifdef NDEBUG
         const bool lists = (dim_max >= 2 || bits) && !use_matrix;
 #else
@@ -551,6 +605,8 @@ struct Engine {
             if (bits) epos[2 * r] = qa, epos[2 * r + 1] = qb;
         }
         aoff.pop_back();  // aoff[v + 1] is now the end of the list of v
+        if (bits)
+            for (size_t r = 0; r < E; ++r) epos[2 * r] -= aoff[elo[r]], epos[2 * r + 1] -= aoff[ehi[r]];
         if (lists) {
             // The lists by neighbour: the vertices w in increasing order hand themselves to their
             // neighbours.
@@ -559,6 +615,303 @@ struct Engine {
                 for (uint32_t q = aoff[w]; q < aoff[w + 1]; ++q)
                     adj[at[(uint32_t)nl[q]]++] = (uint64_t)(uint32_t)w << 32 | (nl[q] >> 32);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Horizon: the edges of a distance matrix, sorted bucket by bucket
+    // ------------------------------------------------------------------
+    // The buckets come from a sample of the lengths: the range of the sample is cut into equal
+    // parts, and the first and the last bucket also take the keys outside this range.
+    inline int bucket_of(uint32_t k) const {
+        return k < bmin ? 0 : (int)std::min<uint32_t>((k - bmin) >> bshift, (uint32_t)NB - 1);
+    }
+    // the keys of bucket b and the later ones begin here
+    inline uint64_t bucket_key(int b) const {
+        return b <= 0 ? 0 : b >= NB ? (uint64_t)1 << 32 : (uint64_t)bmin + ((uint64_t)b << bshift);
+    }
+    // the first bucket boundary with about the given number of edges below it
+    int bucket_for(size_t edges) const {
+        return (int)(std::lower_bound(bstart.begin(), bstart.end(), (uint32_t)std::min(edges, Etot)) - bstart.begin());
+    }
+    // Counts the edges up to the threshold. If their graph gets bit rows and the rank matrix, the
+    // buckets and the empty structures are set up; otherwise the result is false, and all edges are
+    // taken at once (set_edges).
+    bool lazy_init() {
+        deg_tot.assign(n, 0);
+        size_t m = 0;
+        for (int j = 1; j < n; ++j) {
+            const value_t* r = dist + (size_t)j * (j - 1) / 2;
+            uint32_t* deg = deg_tot.data();
+            uint32_t dj = 0;
+            for (int i = 0; i < j; ++i) {
+                const uint32_t in = r[i] <= threshold;
+                deg[i] += in;
+                dj += in;
+            }
+            deg_tot[j] += dj;
+            m += dj;
+        }
+        choose_structures(m);
+        if (!bits || !use_matrix || n > 65536) return false;  // (extend_to packs a vertex into 16 bits)
+        lazy = true;
+        Etot = m;
+        // buckets: the lengths at regular distances in the matrix
+        const size_t pairs = (size_t)n * (n - 1) / 2, stride = pairs / ((size_t)1 << 18) + 1;
+        std::vector<uint32_t> sample;
+        sample.reserve(pairs / stride + 1);
+        for (size_t i = stride / 2; i < pairs; i += stride)
+            if (dist[i] <= threshold) sample.push_back(fkey(dist[i]));
+        uint32_t lo = 0, hi = 0;
+        if (!sample.empty()) {
+            lo = *std::min_element(sample.begin(), sample.end());
+            hi = *std::max_element(sample.begin(), sample.end());
+        }
+        bmin = lo;
+        bshift = 0;
+        while (((hi - lo) >> bshift) >= (1u << 14)) ++bshift;
+        NB = (int)((hi - lo) >> bshift) + 1;
+        std::vector<uint64_t> cum(NB + 1, 0);
+        for (uint32_t k : sample) ++cum[bucket_of(k) + 1];
+        for (int b = 0; b < NB; ++b) cum[b + 1] += cum[b];
+        bstart.assign(NB + 1, (uint32_t)Etot);
+        for (int b = 0; b < NB; ++b) bstart[b] = sample.empty() ? 0 : (uint32_t)(cum[b] * Etot / sample.size());
+        // the arrays by edge and the lists have room for all edges and are written up to the horizon
+        E = 0;
+        bdone = 0;
+        elo.resize(Etot);
+        ehi.resize(Etot);
+        elen.resize(Etot);
+        hpartner.resize(Etot);
+        epos.resize(2 * Etot);
+        nl.resize(2 * Etot + 8);
+        aoff.assign(n + 1, 0);
+        rmat.resize((size_t)n * n + 8);
+        std::fill(rmat.begin(), rmat.end(), RINF);
+        W = (n + 63) / 64;
+        G.assign((size_t)n * W, 0);
+        gcount.assign(n, 0);
+        glo.assign(n, W);
+        ghi.assign(n, -1);
+        uf.resize(n);
+        for (int i = 0; i < n; ++i) uf[i] = i;
+        components = n;
+        return true;
+    }
+    // stable LSD radix sort of a[0..cnt) by a 32-bit key, with t as the second array; digits in
+    // which all keys agree are skipped
+    template <class K> static void radix32(uint64_t*& a, uint64_t*& t, size_t cnt, K key) {
+        const int bits = 11;
+        const uint32_t R = 1u << bits, M = R - 1;
+        std::vector<uint32_t> c(R + 1);
+        uint32_t all = 0;  // the bits in which the keys differ
+        const uint32_t k0 = key(a[0]);
+        for (size_t q = 0; q < cnt; ++q) all |= key(a[q]) ^ k0;
+        for (int sh = 0; sh < 32; sh += bits) {
+            if (!((all >> sh) & M)) continue;
+            std::fill(c.begin(), c.end(), 0);
+            for (size_t q = 0; q < cnt; ++q) ++c[((key(a[q]) >> sh) & M) + 1];
+            for (uint32_t d = 0; d < R; ++d) c[d + 1] += c[d];
+            for (size_t q = 0; q < cnt; ++q) t[c[(key(a[q]) >> sh) & M]++] = a[q];
+            std::swap(a, t);
+        }
+    }
+    // Sorts the buckets [bdone, b1) and appends their edges: the spanning forest goes on, the lists
+    // by rank and the rank matrix receive the edges, and the forward pass gives their partners.
+    void extend_to(int b1) {
+        if (b1 <= bdone) return;
+        const size_t r0 = E, expected = bstart[b1] - bstart[bdone];
+        const uint64_t klo = bucket_key(bdone), khi = bucket_key(b1);
+        bdone = b1;
+        // The edges with keys in [klo, khi) as (key - klo) << 32 | larger vertex << 16 | smaller
+        // vertex (the matrix has fewer than 2^16 points), row by row, which is the order of the CNS
+        // index. A row is first sifted with comparisons of lengths, which let through at least
+        // these edges.
+        std::vector<uint64_t> kv, tv;
+        kv.reserve(expected + expected / 16 + 1024);
+        {
+            const value_t flo = klo ? fval((uint32_t)klo) : -std::numeric_limits<value_t>::infinity();
+            const value_t fhi = khi >> 32 ? threshold : std::min(threshold, fval((uint32_t)khi));
+            std::vector<uint32_t> sift(n + 1);
+            for (int j = 1; j < n; ++j) {
+                const value_t* r = dist + (size_t)j * (j - 1) / 2;
+                size_t k = 0;
+                for (int i = 0; i < j; ++i) {
+                    sift[k] = (uint32_t)i;
+                    k += (r[i] >= flo) & (r[i] <= fhi);
+                }
+                for (size_t q = 0; q < k; ++q) {
+                    const uint32_t i = sift[q];
+                    const uint64_t x = fkey(r[i]);
+                    if (x >= klo && x < khi) kv.push_back((x - klo) << 32 | (uint64_t)j << 16 | i);
+                }
+            }
+        }
+        const size_t cnt = kv.size();
+        if (!cnt) return;
+        std::vector<uint8_t> tree(cnt, 0);
+        {
+            tv.resize(cnt);
+            uint64_t *a = kv.data(), *t = tv.data();
+            // the order of equal lengths, as in sort_raw
+            if (tie_order == 1) std::reverse(a, a + cnt);
+            else if (tie_order == 3) radix32(a, t, cnt, [](uint64_t x) { return (uint32_t)(x & 0xffff); });
+            else if (tie_order == 2)
+                radix32(a, t, cnt, [](uint64_t x) { return tie_hash((uint32_t)(x & 0xffff), (uint32_t)(x >> 16 & 0xffff)); });
+            radix32(a, t, cnt, [](uint64_t x) { return (uint32_t)(x >> 32); });
+            E = r0 + cnt;
+            auto find = [&](int x) {
+                while (uf[x] != x) x = uf[x] = uf[uf[x]];
+                return x;
+            };
+            for (size_t q = 0; q < cnt; ++q) {
+                const size_t r = r0 + q;
+                elo[r] = (int32_t)(a[q] & 0xffff);
+                ehi[r] = (int32_t)(a[q] >> 16 & 0xffff);
+                elen[r] = fval((uint32_t)((a[q] >> 32) + klo));
+                if (components > 1) {
+                    const int fa = find(elo[r]), fb = find(ehi[r]);
+                    if (fa != fb) {
+                        uf[std::max(fa, fb)] = std::min(fa, fb);
+                        tree[q] = 1;
+                        --components;
+                        if (elen[r] != 0) out.bar(0, elen[r]);
+                    }
+                }
+            }
+            std::vector<uint64_t>().swap(kv);
+            std::vector<uint64_t>().swap(tv);
+        }
+        // the rows of G as they are after the last sorted edge (sweeps leave them at their steps)
+        for (int v = 0; v < n; ++v) graph_row(v, aoff[v + 1] - aoff[v]);
+        // The lists by rank stay packed: they move up in place to make room, from the last vertex
+        // down, and the positions that the streams hold move with them.
+        std::vector<uint32_t> off(n + 1, 0), fill(n);
+        for (size_t r = r0; r < E; ++r) ++off[elo[r] + 1], ++off[ehi[r] + 1];
+        for (int v = 0; v < n; ++v) off[v + 1] += off[v] + (aoff[v + 1] - aoff[v]);
+        for (int v = n - 1; v >= 0; --v) {
+            const uint32_t len = aoff[v + 1] - aoff[v];
+            if (len && off[v] != aoff[v]) std::memmove(&nl[off[v]], &nl[aoff[v]], (size_t)len * sizeof(uint64_t));
+            fill[v] = off[v] + len;
+        }
+        for (size_t id = 0; id < npool; ++id)
+            for (int i = 0; i < pool[id].q; ++i) pool[id].pos[i] += off[pool[id].v[i]] - aoff[pool[id].v[i]];
+        for (size_t r = r0; r < E; ++r) {
+            const int a = elo[r], b = ehi[r];
+            const uint32_t pa = fill[a]++, pb = fill[b]++;
+            nl[pa] = (uint64_t)r << 32 | (uint32_t)b;
+            nl[pb] = (uint64_t)r << 32 | (uint32_t)a;
+            epos[2 * r] = pa - off[a];
+            epos[2 * r + 1] = pb - off[b];
+        }
+        // the ranks, row by row from the new list entries
+        for (int v = 0; v < n; ++v) {
+            rank_t* row = rmat.data() + (size_t)v * n;
+            for (uint32_t q = off[v] + (aoff[v + 1] - aoff[v]); q < off[v + 1]; ++q)
+                row[(uint32_t)nl[q]] = (rank_t)(nl[q] >> 32);
+        }
+        aoff.swap(off);
+        // The steps of the new edges, as in forward_bits for runs up to dimension 1: the partner is
+        // the first common bit of the two rows. An edge without a partner outside the spanning
+        // forest is a column.
+        for (size_t r = r0; r < E; ++r) {
+            const int a = elo[r], b = ehi[r];
+            uint64_t *Ga = &G[(size_t)a * W], *Gb = &G[(size_t)b * W];
+            int p = -1;
+            for (int t = std::max(glo[a], glo[b]), wh = std::min(ghi[a], ghi[b]); t <= wh; ++t)
+                if (const uint64_t v = Ga[t] & Gb[t]) {
+                    p = t * 64 + ctz64(v);
+                    break;
+                }
+            hpartner[r] = p;
+            if (p < 0 && !tree[r - r0]) crit_edges.push_back((rank_t)r);
+            Ga[b >> 6] |= (uint64_t)1 << (b & 63);
+            Gb[a >> 6] |= (uint64_t)1 << (a & 63);
+            glo[a] = std::min(glo[a], b >> 6);
+            ghi[a] = std::max(ghi[a], b >> 6);
+            glo[b] = std::min(glo[b], a >> 6);
+            ghi[b] = std::max(ghi[b], a >> 6);
+            ++gcount[a];
+            ++gcount[b];
+        }
+    }
+    // moves the horizon: the number of sorted edges at least doubles
+    void extend_horizon() {
+        WORK(horizon_moves);
+        extend_to(std::min(NB, std::max(bdone + 1, bucket_for(2 * E + 1))));
+#ifndef NDEBUG
+        // cofacets with the new edges join what the streams are expected to deliver
+        for (size_t id = 0; id < npool && id < dbg_floor.size(); ++id)
+            dbg_init((int)id, pool[id].v, pool[id].q, dbg_floor[id].first, dbg_floor[id].second);
+#endif
+    }
+    // does the vertex have edges beyond the horizon?
+    inline bool open_at(int v) const { return aoff[v + 1] - aoff[v] != deg_tot[v]; }
+    // Is there a vertex x with {a, x} and {b, x} both before the edge {a, b} beyond the horizon
+    // (a < b, kab the key of its length)? The order is that of sort_raw.
+    bool lune_witness(int a, int b, uint32_t kab) const {
+        const uint32_t hab = tie_order == 2 ? tie_hash((uint32_t)a, (uint32_t)b) : 0;
+        auto before = [&](int u, int v) {
+            const int lo = std::min(u, v), hi = std::max(u, v);
+            const value_t x = dist[(size_t)hi * (hi - 1) / 2 + lo];
+            if (!(x <= threshold)) return false;
+            const uint32_t k = fkey(x);
+            if (k != kab) return k < kab;
+            if (tie_order == 1) return hi != b ? hi > b : lo > a;
+            if (tie_order == 3) return lo != a ? lo < a : hi < b;
+            if (tie_order == 2) {
+                const uint32_t h = tie_hash((uint32_t)lo, (uint32_t)hi);
+                if (h != hab) return h < hab;
+            }
+            return hi != b ? hi < b : lo < a;
+        };
+        // the neighbours of a through sorted edges, which all come before {a, b}, in increasing
+        // order (their distances to b are in the row of b up to b); then those of b; then all vertices
+        for (int t = glo[a]; t <= ghi[a]; ++t)
+            for (uint64_t todo = G[(size_t)a * W + t]; todo; todo &= todo - 1)
+                if (before(b, t * 64 + ctz64(todo))) return true;
+        for (int t = glo[b]; t <= ghi[b]; ++t)
+            for (uint64_t todo = G[(size_t)b * W + t]; todo; todo &= todo - 1)
+                if (before(a, t * 64 + ctz64(todo))) return true;
+        for (int x = 0; x < n; ++x)
+            if (x != a && x != b && before(a, x) && before(b, x)) return true;
+        return false;
+    }
+    // The edges beyond the horizon that are columns of dimension 1: a column has no common earlier
+    // neighbour of its two vertices. Returns the last bucket that holds an edge beyond the horizon
+    // without such a neighbour, or -1. Most of these edges have a common neighbour through sorted
+    // edges already, which a matrix of the pairs with one tells.
+    int columns_beyond() {
+        for (int v = 0; v < n; ++v) graph_row(v, aoff[v + 1] - aoff[v]);
+        std::vector<uint64_t> cov((size_t)n * W, 0);
+        for (int x = 0; x < n; ++x) {
+            const uint64_t* Gx = &G[(size_t)x * W];
+            const int lo = glo[x], hi = ghi[x];
+            for (int t = lo; t <= hi; ++t)
+                for (uint64_t todo = Gx[t]; todo; todo &= todo - 1) {
+                    uint64_t* ci = &cov[(size_t)(t * 64 + ctz64(todo)) * W];
+                    for (int u = lo; u <= hi; ++u) ci[u] |= Gx[u];
+                }
+        }
+        int worst = -1;
+        const uint64_t klo = bucket_key(bdone);
+        for (int j = 1; j < n; ++j) {
+            const value_t* r = dist + (size_t)j * (j - 1) / 2;
+            const uint64_t* cj = &cov[(size_t)j * W];
+            for (int t = 0; t * 64 < j; ++t) {
+                uint64_t todo = ~cj[t];
+                if (j - t * 64 < 64) todo &= ((uint64_t)1 << (j - t * 64)) - 1;
+                for (; todo; todo &= todo - 1) {
+                    const int i = t * 64 + ctz64(todo);
+                    if (!(r[i] <= threshold)) continue;
+                    const uint32_t k = fkey(r[i]);
+                    if (k < klo) continue;
+                    const int bk = bucket_of(k);
+                    if (bk <= worst || lune_witness(i, j, k)) continue;
+                    worst = bk;
+                }
+            }
+        }
+        return worst;
     }
 
     // ------------------------------------------------------------------
@@ -1061,7 +1414,7 @@ struct Engine {
         std::vector<rank_t>().swap(lrows);
         std::vector<rank_t>().swap(stamp);
         std::vector<uint64_t>().swap(rows);
-        if (dim_max < 2 && !bits && !attempt) hvec<uint64_t>().swap(nl);  // the lists serve the streams of the other kind
+        if (dim_max < 2 && !bits) hvec<uint64_t>().swap(nl);  // the lists serve the streams of the other kind
     }
 
     // the coboundaries of the edges without their lower triangles and without the triangles of
@@ -1475,8 +1828,6 @@ struct Engine {
                     }
                 if (!found) {
                     out.inf(birth);
-                    ++essential1;
-                    if (attempt) return;
                     break;
                 }
                 if (!swept) {
@@ -1770,9 +2121,12 @@ struct Engine {
         if (m == w) return any ? CRITICAL : UPPER;  // without m it is rho
         return classify_matrix(tau, s.q + 1, K, eu, ev);
     }
-    // the rank at which the walk of the lists goes on (RINF: nowhere)
+    // the rank at which the walk of the lists goes on (RINF: nowhere). With the horizon: if the
+    // sorted parts of the lists are at their ends and some vertex has edges beyond the horizon,
+    // the number E of sorted edges is a lower bound, and no list is named.
     inline rank_t next_walk(const Stream& s, int* which = nullptr) const {
         rank_t K = RINF;
+        bool open = false;
         for (int i = 0; i < s.q; ++i)
             if (s.pos[i] < aoff[s.v[i] + 1]) {
                 const rank_t r = (rank_t)(nl[s.pos[i]] >> 32);
@@ -1780,8 +2134,9 @@ struct Engine {
                     K = r;
                     if (which) *which = i;
                 }
-            }
-        return K;
+            } else if (lazy && open_at(s.v[i]))
+                open = true;
+        return K == RINF && open ? (rank_t)E : K;
     }
     // The type of the cofacet tau (k sorted vertices) with maximal edge {eu, ev} of rank K. Let m
     // be the smallest vertex of tau outside the maximal edge, and p the partner of that edge, which
@@ -1791,7 +2146,7 @@ struct Engine {
     CellType classify_matrix(const int32_t* tau, int k, rank_t K, int eu, int ev) const {
         const rank_t* rows[MAXV];
         int nrows = 0, m = -1;
-        const int p = step[K].partner;
+        const int p = partner_of(K);
         bool pin = true;  // p is joined to all vertices of tau except m
         rows[nrows++] = rrow(eu);
         rows[nrows++] = rrow(ev);
@@ -1853,6 +2208,7 @@ struct Engine {
                     s.hK = RINF;
                     return;
                 }
+                if (imax < 0) break;  // at the horizon
                 if (K > bound && !left) break;
                 left -= left != 0;
                 w = (int)(uint32_t)nl[s.pos[imax]++];
@@ -1947,7 +2303,7 @@ struct Engine {
         if (!rmat.empty()) {
             s.cur = s.cend = 0;
             s.budget = sK > R ? WALK_FIRST : WALK_MIN;
-            if (sK <= R && step[R].partner >= 0) own_step(s);
+            if (sK <= R && partner_of(R) >= 0) own_step(s);
             const uint64_t lb = (uint64_t)std::max<rank_t>(sK, R + 1) << 32;
             for (int i = 0; i < q; ++i)
                 s.pos[i] = (uint32_t)(std::lower_bound(nl.data() + aoff[v[i]], nl.data() + aoff[v[i] + 1], lb) - nl.data());
@@ -2128,7 +2484,7 @@ struct Engine {
     // rule 1, and whether c(w) = 1 for some w. The earlier edges at a and at b are the first ca and
     // cb entries of the lists by rank.
     inline bool sweep1_step(Sweep1& S, rank_t K, uint32_t ca, uint32_t cb) {
-        const int a = elo[K], b = ehi[K], p = step[K].partner;
+        const int a = elo[K], b = ehi[K], p = partner_of(K);
         const uint64_t *Fa = &S.F[(size_t)a * W], *Fb = &S.F[(size_t)b * W];
         bool fe = sweep1_has(Fa, b);
         if (fe != (sweep1_has(Fa, p) != sweep1_has(Fb, p))) {
@@ -2180,18 +2536,29 @@ struct Engine {
     }
     // Continue the reduction of a column of dimension 1 edge by edge. On entry the working column
     // is given by vlist and vbuf (with multiplicity), and its coboundary is 0 on every triangle
-    // whose maximal edge has rank < K0. Returns true if there is a pivot (pK, pC); vlist and vbuf
-    // then hold the working column, each edge once. Returns false if the column has no pivot.
-    bool sweep1_column(rank_t K0, std::vector<Entry>& vlist, std::vector<int32_t>& vbuf, const Hash& pivots,
+    // whose maximal edge has rank < K0. Returns 1 if there is a pivot (pK, pC); vlist and vbuf
+    // then hold the working column, each edge once. Returns 0 if the column has no pivot. At the
+    // horizon the sweep looks whether some vertex with an edge of f has edges beyond it. If not, no
+    // later triangle contains an edge of f, and the column has no pivot. Otherwise the horizon
+    // moves; if columns appear, the result is 2, and the reduction of the dimension starts over.
+    int sweep1_column(rank_t K0, std::vector<Entry>& vlist, std::vector<int32_t>& vbuf, const Hash& pivots,
                        const std::vector<int32_t>& v_verts, const std::vector<uint32_t>& col_vstart, rank_t& pK,
                        index_t& pC) {
         Sweep1& S = sw1;
         sweep1_load(S, vlist, vbuf);
-        for (rank_t K = K0; (size_t)K < E; ++K) {
+        for (rank_t K = K0;; ++K) {
+            while ((size_t)K == E) {
+                bool open = false;
+                if (lazy)
+                    for (size_t i = 0; i < S.rows.size() && !open; ++i) open = S.deg[S.rows[i]] && open_at(S.rows[i]);
+                if (!open) return 0;
+                extend_horizon();
+                if (crit_edges.size() > crit_limit) return 2;
+            }
             const int a = elo[K], b = ehi[K];
             WORK(sweep_steps);
-            if (step[K].partner < 0 || !(S.deg[a] | S.deg[b])) continue;  // no triangle, or no edge of f at a or b
-            const uint32_t ca = epos[2 * (size_t)K] - aoff[a], cb = epos[2 * (size_t)K + 1] - aoff[b];
+            if (partner_of(K) < 0 || !(S.deg[a] | S.deg[b])) continue;  // no triangle, or no edge of f at a or b
+            const uint32_t ca = epos[2 * (size_t)K], cb = epos[2 * (size_t)K + 1];
             if (sweep1_step(S, K, ca, cb))
                 for (int w = -1; (w = sweep1_next(S, K, ca, cb, w)) >= 0;) {
                     WORK(sweep_tests);
@@ -2205,7 +2572,7 @@ struct Engine {
                         sweep1_support(S, vlist, vbuf);
                         pK = K;
                         pC = w;
-                        return true;
+                        return 1;
                     }
                     WORK(collisions);
                     for (uint32_t i = col_vstart[j]; i < col_vstart[j + 1]; ++i)
@@ -2215,7 +2582,6 @@ struct Engine {
             graph_row_next(a, b, ca);
             graph_row_next(b, a, cb);
         }
-        return false;
     }
 
     struct Sweep2 {
@@ -2512,7 +2878,7 @@ struct Engine {
 #endif
                 continue;
             }
-            const uint32_t ca = epos[2 * (size_t)K] - aoff[a], cb = epos[2 * (size_t)K + 1] - aoff[b];
+            const uint32_t ca = epos[2 * (size_t)K], cb = epos[2 * (size_t)K + 1];
             const index_t C = sweep2_step(S, K, ca, cb, [&](index_t C) {
                 const int32_t j = pivots.get(K, C);
                 if (j < 0) return false;
@@ -2585,6 +2951,7 @@ struct Engine {
         const int q = dim + 1;
         const size_t ncols = cr.size();
         const bool sweeps = q <= 3 && bits && sweep_after >= 0;
+        const long long after = q == 2 && sweep_auto ? SWEEP_AFTER_BITS : sweep_after;
         // reduction columns of the columns with a pivot: flattened simplices
         std::vector<int32_t> v_verts;
         std::vector<rank_t> v_rank;
@@ -2656,7 +3023,7 @@ struct Engine {
                     const int s0 = heap.pop();
                     Stream& h = pool[s0];
                     if (h.hC < 0) {
-                        if (sweeps && (long long)npool >= sweep_after) {
+                        if (sweeps && (long long)npool >= after) {
                             // The working column is large and a stream would have to be looked at
                             // further: follow the column edge by edge instead. Every key in the
                             // heap has rank at least h.hK, so the coboundary of the working column
@@ -2664,11 +3031,29 @@ struct Engine {
                             // critical ones because the streams have passed them, and then on the
                             // lower ones as well, since the first tetrahedron with coefficient 1 is
                             // never lower.
-                            found = q == 2 ? sweep1_column(h.hK, vlist, vbuf, pivots, v_verts, col_vstart, pK, pC)
-                                           : sweep2_column(h.hK, vlist, vbuf, pivots, v_verts, col_vstart, pK, pC);
+                            const int res = q == 2 ? sweep1_column(h.hK, vlist, vbuf, pivots, v_verts, col_vstart, pK, pC)
+                                                   : sweep2_column(h.hK, vlist, vbuf, pivots, v_verts, col_vstart, pK, pC);
+                            if (res == 2) {
+                                restart = true;
+                                return;
+                            }
+                            found = res == 1;
                             ptype = CRITICAL;
                             heap.clear();
                             break;
+                        }
+                        if (lazy && (size_t)h.hK == E && bdone < NB) {
+                            // The stream is at the horizon, and so are all others in the heap: the
+                            // coboundary of the working column is 0 on the triangles of the sorted
+                            // edges, and a vertex of the stream has edges beyond the horizon. The
+                            // horizon moves, and the bounds of the streams still hold.
+                            extend_horizon();
+                            if (crit_edges.size() > crit_limit) {
+                                restart = true;
+                                return;
+                            }
+                            hpush(s0);
+                            continue;
                         }
                         // a lower bound: look only as far as the next stream requires
                         refine(h, heap.empty() ? RINF - 1 : heap.top().K);
@@ -2725,8 +3110,6 @@ struct Engine {
                 }
                 if (!found) {
                     out.inf(birth);
-                    if (q == 2) ++essential1;
-                    if (q == 2 && attempt) return;
                     break;
                 }
                 const int32_t j = pivots.get(pK, pC);
@@ -2797,7 +3180,57 @@ struct Engine {
         }
     }
 
+    // A run up to dimension 1 with the horizon. The spanning forest has to be complete below the
+    // horizon. Columns of dimension 1 can appear while the horizon moves during the reduction,
+    // which then stops at once, or lie beyond the horizon after it; in both cases all columns are
+    // reduced again.
+    void compute_lazy() {
+        out.str("persistence intervals in dim 0:\n");
+        extend_to(std::max(1, bucket_for((size_t)(horizon0 * (double)Etot))));
+        while (components > 1 && bdone < NB) extend_horizon();
+        for (int c = 0; c < components; ++c) out.inf(0);
+#ifdef PHASE_TIMES
+        fprintf(stderr, "PHASE horizon: %zu of %zu edges\n", E, Etot);
+#endif
+        PHASE("edges up to the horizon");
+        Hash cleared, pivots;
+        cleared.init(0);
+        const size_t mark = out.buf.size();
+        for (;;) {
+            const std::vector<rank_t> cr(crit_edges);
+            std::vector<int32_t> cv(2 * cr.size());
+            for (size_t i = 0; i < cr.size(); ++i) cv[2 * i] = elo[cr[i]], cv[2 * i + 1] = ehi[cr[i]];
+            out.buf.resize(mark);
+            crit_limit = cr.size();
+            restart = false;
+            reduce_dimension(1, cv, cr, std::vector<uint32_t>(cr.size(), NO_FIRST), cleared, pivots);
+#ifdef PHASE_TIMES
+            fprintf(stderr, "PHASE horizon: %zu of %zu edges, %zu columns%s\n", E, Etot, cr.size(), restart ? ", stopped" : "");
+#endif
+            PHASE("reduce1");
+            if (restart) {
+                WORK(horizon_restarts);
+                continue;
+            }
+            if (bdone < NB) {
+                const int b = columns_beyond();
+                if (b >= 0) {
+                    WORK(horizon_beyond);
+                    extend_to(b + 1);
+                }
+                assert(bdone == NB || columns_beyond() < 0);
+                PHASE("columns beyond the horizon");
+            }
+            if (crit_edges.size() == cr.size()) break;
+        }
+        crit_limit = std::numeric_limits<size_t>::max();
+    }
+
     void compute() {
+        if (lazy) {
+            compute_lazy();
+            return;
+        }
         forward();
         if (dim_max < 1) return;
         mmark.assign(n, 0);
@@ -2899,28 +3332,13 @@ static void edges_from_lower(const value_t* D, int n, value_t threshold, uint64_
             if (r[i] <= threshold && fkey(r[i]) < bound) raw.push_back({(uint32_t)i, (uint32_t)j, fkey(r[i])});
     }
 }
-// Is there a point w with d(i, w) < d(i, j) and d(j, w) < d(i, j), for i < j? Then the edges from w
-// to i and j come before the edge {i, j}, whatever the order of edges of equal length.
-static bool shorter_way(const value_t* D, int n, int i, int j) {
-    const value_t *ri = D + (size_t)i * (i - 1) / 2, *rj = D + (size_t)j * (j - 1) / 2;
-    const value_t L = rj[i];
-    for (int w = 0; w < i; ++w)
-        if (ri[w] < L && rj[w] < L) return true;
-    for (int w = i + 1; w < n; ++w) {
-        if (w == j) continue;
-        const value_t di = D[(size_t)w * (w - 1) / 2 + i], dj = w < j ? rj[w] : D[(size_t)w * (w - 1) / 2 + j];
-        if (di < L && dj < L) return true;
-    }
-    return false;
-}
-
 int main(int argc, char** argv) {
     const char* filename = nullptr;
     int dim_max = 1;
     value_t threshold = std::numeric_limits<value_t>::max();
     long long sweep = SWEEP_AFTER;
     Format format = BINARY;
-    double horizon = -1;  // --horizon: the part of the edges of the first attempt (0: none; -1: the default)
+    double horizon = -1;  // --horizon: the part of the edges up to the first horizon (0: none; -1: the default)
     Engine en;
     bool threshold_given = false;
     for (int i = 1; i < argc; ++i) {
@@ -3193,69 +3611,17 @@ int main(int argc, char** argv) {
                      (double)threshold);
         out.str(t);
     };
-    // Horizon. A run up to dimension 1 on a distance matrix without a threshold first takes only
-    // the shortest edges (an eighth of them, or the part given by --horizon). The result is that
-    // of all edges if the graph of these edges is connected, every column of dimension 1 has a
-    // pivot, and for every longer edge {i, j} some point is nearer to i and to j than they are to
-    // each other. Then the spanning forest lies in that graph, no longer edge is a column, since
-    // its lune is not empty, and every column is reduced as it would be with all edges, up to its
-    // pivot. Otherwise the output is given up, and all edges are taken.
-    if (horizon < 0) horizon = threshold_given ? 0 : HORIZON;
+    // Horizon: a run up to dimension 1 on a distance matrix whose graph gets bit rows and the rank
+    // matrix sorts its edges only as far as the reduction needs them (see Engine::lazy_init).
+    if (horizon < 0) horizon = HORIZON;
     if (matrix && horizon > 0 && horizon < 1 && en.dim_max == 1) {
-        // a length that leaves about this part of the edges below it, from a sample of the lengths
-        std::vector<uint32_t> sample;
-        const size_t stride = D.size() / 200000 + 1;
-        for (size_t i = stride / 2; i < D.size(); i += stride)
-            if (D[i] <= threshold) sample.push_back(fkey(D[i]));
-        uint64_t bound = 0;
-        if (!sample.empty()) {
-            const size_t k = std::min(sample.size() - 1, (size_t)(horizon * (double)sample.size()));
-            std::nth_element(sample.begin(), sample.begin() + k, sample.end());
-            bound = (uint64_t)sample[k] + 1;
-        }
-        std::vector<RawEdge> shortest;
-        size_t all = 0;
-        for (size_t i = 0; i < D.size(); ++i) all += D[i] <= threshold;
-        if (bound) edges_from_lower(D.data(), n, threshold, bound, shortest);
-        const size_t below = shortest.size();
-        if (below && below < all) {
-            Engine* first = new Engine(en);
-            first->attempt = true;
-            // the ranks are looked up as they will be with all edges
-            if (en.rank_matrix == 0 && (uint64_t)8 * all >= (uint64_t)n * n) first->rank_matrix = 1;
-            const size_t mark = out.buf.size();
-            first->set_edges(shortest, true);
-            header(all);
+        en.dist = D.data();
+        en.horizon0 = horizon;
+        if (en.lazy_init()) {
+            header(en.Etot);
             PHASE("edges");
-            first->compute();
-            bool ok = first->components == 1 && first->essential1 == 0;
-            // For a longer edge {i, j}, the nearest neighbours of i are tried first: they are
-            // nearer to i than j is, and most of them are nearer to j than i is.
-            size_t checked = 0;
-            for (int j = 1; j < n && ok; ++j) {
-                const value_t* r = D.data() + (size_t)j * (j - 1) / 2;
-                for (int i = 0; i < j && ok; ++i) {
-                    const value_t len = r[i];
-                    if (!(len <= threshold) || fkey(len) < bound) continue;
-                    ++checked;
-                    bool found = false;
-                    const uint64_t* near = first->nl.data() + first->aoff[i];
-                    const uint32_t tries = std::min<uint32_t>(16, first->aoff[i + 1] - first->aoff[i]);
-                    for (uint32_t k = 0; k < tries && !found; ++k) {
-                        const size_t w = (uint32_t)near[k];
-                        found = (w < (size_t)j ? r[w] : D[w * (w - 1) / 2 + j]) < len;
-                    }
-                    ok = found || shorter_way(D.data(), n, i, j);
-                }
-            }
-            delete first;
-#ifdef PHASE_TIMES
-            fprintf(stderr, "PHASE horizon: %zu of %zu edges, %zu longer edges checked: %s\n", below, all, checked,
-                    ok ? "kept" : "given up");
-#endif
-            PHASE("longer edges");
-            if (ok) return 0;
-            out.buf.resize(mark);
+            en.compute();
+            return 0;
         }
     }
     if (matrix) {
