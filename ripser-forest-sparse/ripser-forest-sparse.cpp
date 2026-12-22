@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Ulrich Bauer
+// SPDX-License-Identifier: MIT
+
 /*
  ripser-forest-sparse: ripser-forest with data structures that follow the density of the
  graph. The algorithm is that of ../ripser-forest (Ripser's cohomology algorithm restricted to
@@ -66,8 +69,7 @@
  lists and ranks the edges only up to a horizon (an eighth of the edges at first), which moves
  on when a coboundary stream or a sweep reaches it. After the reduction every edge beyond the
  final horizon is shown to have a common earlier neighbour; otherwise the horizon moves behind
- that edge, and the dimension is reduced again. The README has the details and the
- measurements.
+ that edge, and the dimension is reduced again.
 */
 
 #include <algorithm>
@@ -1662,7 +1664,7 @@ struct Engine {
     // 1. The apparent cofacet e + {p} has the coefficient f(e) + f(ap) + f(bp). If it is 1, the
     //    reduction by this apparent cofacet adds e to f. After that, f(e) = f(ap) + f(bp).
     // 2. The first triangle e + {w} of the step with coefficient f(e) + f(aw) + f(bw) = 1 is
-    //    critical (see ../ripser-forest/README.md), so it is enough to look at the critical
+    //    critical (see the header of ripser-forest.cpp), so it is enough to look at the critical
     //    triangles of the step, in order. Such a triangle is the pivot unless another column
     //    owns it; then the reduction column of that column is added to f, and the search goes on.
     std::vector<uint64_t> fbits;

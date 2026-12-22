@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Ulrich Bauer
+// SPDX-License-Identifier: MIT
+
 /*
  ripser-forest-parallel: ripser-forest with threads (F2 coefficients).
 

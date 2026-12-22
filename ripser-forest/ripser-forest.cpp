@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Ulrich Bauer
+// SPDX-License-Identifier: MIT
+
 /*
  ripser-forest: Ripser's cohomology algorithm restricted to the critical cells
  of the generation forest of the edge-lexicographic order (F2 coefficients).
