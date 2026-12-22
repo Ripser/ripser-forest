@@ -18,8 +18,11 @@ endif
 ifeq ($(origin CC),default)
 CC = cc
 endif
-CXXFLAGS = -std=c++11 -Wall -O3 -DNDEBUG
-ASSERT_FLAGS = -std=c++11 -Wall -O2
+# Without fused multiply-add, the distances of a point cloud are the same on every processor and in
+# every build (as on x86); with it, their last digits depend on the optimizer.
+NO_FMA = -ffp-contract=off
+CXXFLAGS = -std=c++11 -Wall -O3 -DNDEBUG $(NO_FMA)
+ASSERT_FLAGS = -std=c++11 -Wall -O2 $(NO_FMA)
 
 FOREST = ripser-forest/ripser-forest.cpp
 PARALLEL = ripser-forest-parallel/ripser-forest-parallel.cpp

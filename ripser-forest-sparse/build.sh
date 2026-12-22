@@ -6,6 +6,6 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
 cxx="${CXX:-g++}"
-"$cxx" -std=c++11 -O3 -DNDEBUG ripser-forest-sparse.cpp -o build/ripser-forest-sparse
-"$cxx" -std=c++11 -O2 ripser-forest-sparse.cpp -o build/ripser-forest-sparse-assert
-"$cxx" -std=c++11 -O3 -DNDEBUG -DCOUNT_WORK -DPHASE_TIMES ripser-forest-sparse.cpp -o build/ripser-forest-sparse-count
+"$cxx" -std=c++11 -ffp-contract=off -O3 -DNDEBUG ripser-forest-sparse.cpp -o build/ripser-forest-sparse
+"$cxx" -std=c++11 -ffp-contract=off -O2 ripser-forest-sparse.cpp -o build/ripser-forest-sparse-assert
+"$cxx" -std=c++11 -ffp-contract=off -O3 -DNDEBUG -DCOUNT_WORK -DPHASE_TIMES ripser-forest-sparse.cpp -o build/ripser-forest-sparse-count
