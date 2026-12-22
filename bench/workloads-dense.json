@@ -1,0 +1,14 @@
+[
+ ["sphere192", 1, null],
+ ["sphere192", 2, null],
+ ["sphere192", 3, null],
+ ["circle600", 1, null],
+ ["rp2_600", 1, null],
+ ["rp2_600", 2, null],
+ ["rp2_600", 3, null],
+ ["semimetric320", 1, null],
+ ["o3_1024", 1, null],
+ ["o3_1024", 2, null],
+ ["cyclooctane", 1, null],
+ ["o3_4096", 1, null]
+]

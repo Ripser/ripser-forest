@@ -1,0 +1,11 @@
+[
+ ["o3_4096", 1, 1.4],
+ ["o3_4096", 2, 1.4],
+ ["o3_4096", 3, 1.4],
+ ["o3_8192", 1, 1.0],
+ ["o3_8192", 2, 1.0],
+ ["clifford_torus_50000", 1, 0.15, "point-cloud"],
+ ["clifford_torus_50000", 2, 0.15, "point-cloud"],
+ ["clifford_torus_200000", 1, 0.075, "point-cloud"],
+ ["clifford_torus_200000", 2, 0.075, "point-cloud", ["ripser-upstream"]]
+]
