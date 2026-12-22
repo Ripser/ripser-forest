@@ -39,7 +39,8 @@ barcode is written as by Ripser. The remaining options (`--ties`, `--sweep`, `--
 `--bit-rows`, `--rank-matrix`) change how the barcode is computed, but not the barcode; they serve
 tests and measurements.
 
-`ripser-forest` and `ripser-forest-parallel` use SSE2 instructions and need an x86 processor.
+The programs run on x86 and ARM processors. On x86 they scan rows of the distance ranks with SSE2
+instructions; elsewhere, or when compiled with `-DNO_SIMD`, they use plain loops instead.
 
 ## Tests and benchmarks
 

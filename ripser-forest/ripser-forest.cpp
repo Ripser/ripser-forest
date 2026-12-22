@@ -105,14 +105,13 @@
 #include <string>
 #include <vector>
 #include <sys/mman.h>
-#include <emmintrin.h>
 
 // Switches for the optimizations that do not come from the structure of the filtration (all off by
 // default, that is, all optimizations on):
 //   NO_HUGE_PAGES  large arrays without 2 MiB alignment and transparent huge pages
 //   BINARY_HEAP    a binary heap of stream heads instead of the radix heap
 //   STD_SORT       std::stable_sort of the edges instead of the radix sort
-//   NO_SIMD        scalar scans of rank rows instead of SSE2
+//   NO_SIMD        plain loops for the scans of rank rows instead of SSE2 (always without SSE2)
 //   PLAIN          all of the above, and no witness walks (WITNESS_CAP 0) and walks of single
 //                  entries (MIN_STEPS 1, FIRST_STEPS 1)
 // With PLAIN and --sweep never --horizon 0, the program reduces with the generation forest and the
@@ -125,6 +124,15 @@
 #define WITNESS_CAP 0
 #define MIN_STEPS 1
 #define FIRST_STEPS 1
+#endif
+
+// The scans of rank rows use SSE2 where the compiler targets it, and otherwise, or with NO_SIMD,
+// plain loops that give the same results.
+#if !defined(__SSE2__) && !defined(NO_SIMD)
+#define NO_SIMD
+#endif
+#ifndef NO_SIMD
+#include <emmintrin.h>
 #endif
 
 // Allocator for large arrays: 2 MiB alignment and transparent huge pages
@@ -876,7 +884,7 @@ struct Engine {
     // ------------------------------------------------------------------
     // Classification of a cofacet
     // ------------------------------------------------------------------
-    // any x in [lo, hi) with r0[x], r1[x], r2[x] < K (SSE2)
+    // any x in [lo, hi) with r0[x], r1[x], r2[x] < K
     static inline bool any3(const rank_t* r0, const rank_t* r1, const rank_t* r2, int lo, int hi,
                             rank_t K) {
         int x = lo;
@@ -899,7 +907,7 @@ struct Engine {
         return false;
     }
 
-    // any x in [lo, hi) with r[k][x] < K for all k < m (SSE2)
+    // any x in [lo, hi) with r[k][x] < K for all k < m
     static inline bool any_rows(const rank_t* const* r, int m, int lo, int hi, rank_t K) {
         int x = lo;
 #ifndef NO_SIMD
@@ -919,13 +927,13 @@ struct Engine {
         return false;
     }
 
-    // bit k set iff r0[x+k], r1[x+k], r2[x+k] < K, for k < 8 (SSE2)
+    // bit k set iff r0[x+k], r1[x+k], r2[x+k] < K, for k < 8
     static inline int mask8_all3(const rank_t* r0, const rank_t* r1, const rank_t* r2, int x, rank_t K) {
 #ifdef NO_SIMD
         int m = 0;
         for (int k = 0; k < 8; ++k) m |= (r0[x + k] < K && r1[x + k] < K && r2[x + k] < K) << k;
         return m;
-#endif
+#else
         const __m128i vK = _mm_set1_epi32(K);
         const __m128i a0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x)), vK);
         const __m128i a1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x + 4)), vK);
@@ -936,9 +944,10 @@ struct Engine {
         const __m128i m0 = _mm_and_si128(c0, _mm_and_si128(a0, b0));
         const __m128i m1 = _mm_and_si128(c1, _mm_and_si128(a1, b1));
         return _mm_movemask_ps(_mm_castsi128_ps(m0)) | (_mm_movemask_ps(_mm_castsi128_ps(m1)) << 4);
+#endif
     }
 
-    // bit k set iff r0, r1, r2 < K and r3 >= K at x+k, for k < 8 (SSE2)
+    // bit k set iff r0, r1, r2 < K and r3 >= K at x+k, for k < 8
     static inline int mask8_att4(const rank_t* r0, const rank_t* r1, const rank_t* r2, const rank_t* r3,
                                  int x, rank_t K) {
 #ifdef NO_SIMD
@@ -946,7 +955,7 @@ struct Engine {
         for (int k = 0; k < 8; ++k)
             mask |= (r0[x + k] < K && r1[x + k] < K && r2[x + k] < K && r3[x + k] >= K) << k;
         return mask;
-#endif
+#else
         const __m128i vK = _mm_set1_epi32(K);
         __m128i m[2];
         for (int h = 0; h < 2; ++h) {
@@ -958,16 +967,17 @@ struct Engine {
             m[h] = _mm_andnot_si128(d, _mm_and_si128(_mm_and_si128(a, b), c));
         }
         return _mm_movemask_ps(_mm_castsi128_ps(m[0])) | (_mm_movemask_ps(_mm_castsi128_ps(m[1])) << 4);
+#endif
     }
 
-    // bit k set iff r0[x+k] < K, r1[x+k] < K and r2[x+k] >= K, for k < 8 (SSE2)
+    // bit k set iff r0[x+k] < K, r1[x+k] < K and r2[x+k] >= K, for k < 8
     static inline int mask8_attention(const rank_t* r0, const rank_t* r1, const rank_t* r2, int x,
                                       rank_t K) {
 #ifdef NO_SIMD
         int m = 0;
         for (int k = 0; k < 8; ++k) m |= (r0[x + k] < K && r1[x + k] < K && r2[x + k] >= K) << k;
         return m;
-#endif
+#else
         const __m128i vK = _mm_set1_epi32(K);
         const __m128i a0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x)), vK);
         const __m128i a1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x + 4)), vK);
@@ -978,6 +988,7 @@ struct Engine {
         const __m128i m0 = _mm_andnot_si128(c0, _mm_and_si128(a0, b0));
         const __m128i m1 = _mm_andnot_si128(c1, _mm_and_si128(a1, b1));
         return _mm_movemask_ps(_mm_castsi128_ps(m0)) | (_mm_movemask_ps(_mm_castsi128_ps(m1)) << 4);
+#endif
     }
 
     // Is there an earlier neighbour x of m (edge rank < K) with lo < x < m that is

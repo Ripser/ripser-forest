@@ -86,7 +86,13 @@
 #include <utility>
 #include <vector>
 #include <sys/mman.h>
-#if defined(__SSE2__) && !defined(NO_SIMD)
+
+// The scans of rank rows use SSE2 where the compiler targets it, and otherwise, or with NO_SIMD,
+// plain loops that give the same results.
+#if !defined(__SSE2__) && !defined(NO_SIMD)
+#define NO_SIMD
+#endif
+#ifndef NO_SIMD
 #include <emmintrin.h>
 #endif
 
@@ -2095,7 +2101,7 @@ struct Engine {
     // called for each, and the scan stops when it returns true.
     template <class F>
     inline void scan_rows(const rank_t* const* rows, int k, int lo, int hi, rank_t K, F&& f, const rank_t* not_in = nullptr) const {
-#if defined(__SSE2__) && !defined(NO_SIMD)
+#ifndef NO_SIMD
         const __m128i kv = _mm_set1_epi32(K);
         for (int y = lo; y < hi; y += 4) {
             __m128i m = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(rows[0] + y)), kv);
