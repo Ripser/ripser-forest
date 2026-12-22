@@ -87,13 +87,14 @@
 #include <vector>
 #include <sys/mman.h>
 
-// The scans of rank rows use SSE2 where the compiler targets it, and otherwise, or with NO_SIMD,
-// plain loops that give the same results.
-#if !defined(__SSE2__) && !defined(NO_SIMD)
-#define NO_SIMD
-#endif
-#ifndef NO_SIMD
+// The scans of rank rows use SSE2 or NEON (64-bit ARM), four ranks at a time, and on other
+// processors, or with NO_SIMD, plain loops that give the same results.
+#if !defined(NO_SIMD) && defined(__SSE2__)
 #include <emmintrin.h>
+#elif !defined(NO_SIMD) && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif !defined(NO_SIMD)
+#define NO_SIMD
 #endif
 
 // Allocator for large arrays: 2 MiB alignment and transparent huge pages (madvise).
@@ -129,6 +130,31 @@ typedef float value_t;
 typedef int64_t index_t;
 typedef int32_t rank_t;
 static const rank_t RINF = std::numeric_limits<int32_t>::max();
+
+// Four ranks at a time: vless(p, k) compares p[0..3] with the four copies of a rank in k = vrank(K),
+// and the result is a mask with one lane for each.
+#ifndef NO_SIMD
+#ifdef __SSE2__
+typedef __m128i vranks;
+typedef __m128i vmask;
+static inline vranks vrank(rank_t K) { return _mm_set1_epi32(K); }
+static inline vmask vless(const rank_t* p, vranks k) { return _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)p), k); }
+static inline vmask vand(vmask a, vmask b) { return _mm_and_si128(a, b); }
+static inline vmask vand_not(vmask a, vmask b) { return _mm_andnot_si128(b, a); }  // a and not b
+static inline int vbits(vmask a) { return _mm_movemask_ps(_mm_castsi128_ps(a)); }  // lane i to bit i
+#else
+typedef int32x4_t vranks;
+typedef uint32x4_t vmask;
+static inline vranks vrank(rank_t K) { return vdupq_n_s32(K); }
+static inline vmask vless(const rank_t* p, vranks k) { return vcltq_s32(vld1q_s32(p), k); }
+static inline vmask vand(vmask a, vmask b) { return vandq_u32(a, b); }
+static inline vmask vand_not(vmask a, vmask b) { return vbicq_u32(a, b); }  // a and not b
+static inline int vbits(vmask a) {  // lane i to bit i
+    static const uint32_t bit[4] = {1, 2, 4, 8};
+    return (int)vaddvq_u32(vandq_u32(a, vld1q_u32(bit)));
+}
+#endif
+#endif
 static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #ifndef RADIX_BITS
 #define RADIX_BITS 8
@@ -2102,13 +2128,13 @@ struct Engine {
     template <class F>
     inline void scan_rows(const rank_t* const* rows, int k, int lo, int hi, rank_t K, F&& f, const rank_t* not_in = nullptr) const {
 #ifndef NO_SIMD
-        const __m128i kv = _mm_set1_epi32(K);
+        const vranks kv = vrank(K);
         for (int y = lo; y < hi; y += 4) {
-            __m128i m = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(rows[0] + y)), kv);
+            vmask m = vless(rows[0] + y, kv);
             for (int j = 1; j < k; ++j)
-                m = _mm_and_si128(m, _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(rows[j] + y)), kv));
-            if (not_in) m = _mm_andnot_si128(_mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(not_in + y)), kv), m);
-            int mask = _mm_movemask_ps(_mm_castsi128_ps(m));
+                m = vand(m, vless(rows[j] + y, kv));
+            if (not_in) m = vand_not(m, vless(not_in + y, kv));
+            int mask = vbits(m);
             if (y + 4 > hi) mask &= (1 << (hi - y)) - 1;
             for (; mask; mask &= mask - 1)
                 if (f(y + __builtin_ctz(mask))) return;

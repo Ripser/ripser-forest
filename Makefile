@@ -6,6 +6,8 @@
 #                   threshold (about 3 minutes)
 # make bench-sparse ripser-forest-sparse against upstream Ripser and ripser-forest on inputs with a
 #                   threshold, up to 200,000 points (about 40 minutes, most of it upstream Ripser)
+# make bench-simd   ripser-forest and ripser-forest-sparse against their builds without vector
+#                   instructions, on the inputs of bench-dense (about 6 minutes)
 # make bench-threads  ripser-forest-parallel with BENCH_THREADS threads against ripser-forest
 # The tests and benchmarks need Python 3 with numpy, and download upstream Ripser. The results of a
 # benchmark are written to bench/results/<time>-<host>.
@@ -104,12 +106,17 @@ BENCH_REPS = 3
 BENCH_THREADS = 1 2 4 8 16
 comma = ,
 BENCH_PROGRAMS = $(addprefix $(B)/,ripser-forest ripser-forest-count ripser-forest-parallel ripser-forest-parallel-count ripser-forest-sparse ripser-forest-sparse-count timer)
+PLAIN_LOOPS = $(B)/ripser-forest-plain-loops $(B)/ripser-forest-sparse-plain-loops
 $(B)/ripser-forest $(B)/ripser-forest-count: $(FOREST) | $(B)
 	$(CXX) $(CXXFLAGS) $(if $(findstring -count,$@),-DCOUNT_WORK) $< -o $@
 $(B)/ripser-forest-parallel $(B)/ripser-forest-parallel-count: $(PARALLEL) | $(B)
 	$(CXX) $(CXXFLAGS) -pthread $(if $(findstring -count,$@),-DCOUNT_WORK) $< -o $@
 $(B)/ripser-forest-sparse $(B)/ripser-forest-sparse-count: $(SPARSE) | $(B)
 	$(CXX) $(CXXFLAGS) $(if $(findstring -count,$@),-DCOUNT_WORK) $< -o $@
+$(B)/ripser-forest-plain-loops: $(FOREST) | $(B)
+	$(CXX) $(CXXFLAGS) -DNO_SIMD $< -o $@
+$(B)/ripser-forest-sparse-plain-loops: $(SPARSE) | $(B)
+	$(CXX) $(CXXFLAGS) -DNO_SIMD $< -o $@
 $(B)/ripser-upstream: build/upstream/ripser.cpp tests/precision.hpp | $(B)
 	$(CXX) $(CXXFLAGS) -DUSE_ROBINHOOD_HASHMAP -include tests/precision.hpp $< -o $@
 $(B)/timer: bench/timer.c | $(B)
@@ -121,6 +128,10 @@ bench-dense bench-sparse bench-threads: bench-%: $(BENCH_PROGRAMS) $(B)/BUILD_IN
 	python3 -I bench/make-inputs.py bench/data bench/workloads-$*.json
 	python3 -I bench/run.py --programs $(PROGRAMS_$*) --workloads bench/workloads-$*.json --reps $(BENCH_REPS) --count --timeout 3600 --digests
 bench-sparse: $(B)/ripser-upstream
+bench-simd: $(BENCH_PROGRAMS) $(PLAIN_LOOPS) $(B)/BUILD_INFO
+	python3 -I bench/make-inputs.py bench/data bench/workloads-dense.json
+	python3 -I bench/run.py --programs $(PROGRAMS_simd) --workloads bench/workloads-dense.json --reps $(BENCH_REPS) --timeout 3600 --digests
+PROGRAMS_simd = ripser-forest,ripser-forest-plain-loops,ripser-forest-sparse,ripser-forest-sparse-plain-loops
 PROGRAMS_dense = ripser-forest,ripser-forest-sparse
 PROGRAMS_sparse = ripser-upstream,ripser-forest,ripser-forest-sparse
 PROGRAMS_threads = ripser-forest,$(subst $() $(),$(comma),$(foreach t,$(BENCH_THREADS),ripser-forest-parallel@$(t)))
@@ -128,4 +139,4 @@ PROGRAMS_threads = ripser-forest,$(subst $() $(),$(comma),$(foreach t,$(BENCH_TH
 clean:
 	rm -rf build bench/bin
 
-.PHONY: all test test-sparse test-tsan bench-dense bench-sparse bench-threads clean
+.PHONY: all test test-sparse test-tsan bench-dense bench-sparse bench-threads bench-simd clean

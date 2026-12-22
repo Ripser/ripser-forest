@@ -111,7 +111,7 @@
 //   NO_HUGE_PAGES  large arrays without 2 MiB alignment and transparent huge pages
 //   BINARY_HEAP    a binary heap of stream heads instead of the radix heap
 //   STD_SORT       std::stable_sort of the edges instead of the radix sort
-//   NO_SIMD        plain loops for the scans of rank rows instead of SSE2 (always without SSE2)
+//   NO_SIMD        plain loops for the scans of rank rows instead of SSE2 or NEON
 //   PLAIN          all of the above, and no witness walks (WITNESS_CAP 0) and walks of single
 //                  entries (MIN_STEPS 1, FIRST_STEPS 1)
 // With PLAIN and --sweep never --horizon 0, the program reduces with the generation forest and the
@@ -126,13 +126,14 @@
 #define FIRST_STEPS 1
 #endif
 
-// The scans of rank rows use SSE2 where the compiler targets it, and otherwise, or with NO_SIMD,
-// plain loops that give the same results.
-#if !defined(__SSE2__) && !defined(NO_SIMD)
-#define NO_SIMD
-#endif
-#ifndef NO_SIMD
+// The scans of rank rows use SSE2 or NEON (64-bit ARM), four ranks at a time, and on other
+// processors, or with NO_SIMD, plain loops that give the same results.
+#if !defined(NO_SIMD) && defined(__SSE2__)
 #include <emmintrin.h>
+#elif !defined(NO_SIMD) && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif !defined(NO_SIMD)
+#define NO_SIMD
 #endif
 
 // Allocator for large arrays: 2 MiB alignment and transparent huge pages
@@ -170,6 +171,37 @@ typedef float value_t;
 typedef int64_t index_t;
 typedef int32_t rank_t;
 static const rank_t RINF = std::numeric_limits<int32_t>::max();
+
+// Four ranks at a time: vless(p, k) compares p[0..3] with the four copies of a rank in k = vrank(K),
+// and the result is a mask with one lane for each.
+#ifndef NO_SIMD
+#ifdef __SSE2__
+typedef __m128i vranks;
+typedef __m128i vmask;
+static inline vranks vrank(rank_t K) { return _mm_set1_epi32(K); }
+static inline vmask vless(const rank_t* p, vranks k) { return _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)p), k); }
+static inline vmask vand(vmask a, vmask b) { return _mm_and_si128(a, b); }
+static inline vmask vand_not(vmask a, vmask b) { return _mm_andnot_si128(b, a); }  // a and not b
+static inline vmask vor(vmask a, vmask b) { return _mm_or_si128(a, b); }
+static inline bool vany(vmask a) { return _mm_movemask_epi8(a) != 0; }
+static inline int vbits(vmask a, vmask b) {  // lane i of a to bit i, of b to bit i + 4
+    return _mm_movemask_ps(_mm_castsi128_ps(a)) | (_mm_movemask_ps(_mm_castsi128_ps(b)) << 4);
+}
+#else
+typedef int32x4_t vranks;
+typedef uint32x4_t vmask;
+static inline vranks vrank(rank_t K) { return vdupq_n_s32(K); }
+static inline vmask vless(const rank_t* p, vranks k) { return vcltq_s32(vld1q_s32(p), k); }
+static inline vmask vand(vmask a, vmask b) { return vandq_u32(a, b); }
+static inline vmask vand_not(vmask a, vmask b) { return vbicq_u32(a, b); }  // a and not b
+static inline vmask vor(vmask a, vmask b) { return vorrq_u32(a, b); }
+static inline bool vany(vmask a) { return vmaxvq_u32(a) != 0; }
+static inline int vbits(vmask a, vmask b) {  // lane i of a to bit i, of b to bit i + 4
+    static const uint16_t bit[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    return vaddvq_u16(vandq_u16(vcombine_u16(vmovn_u32(a), vmovn_u32(b)), vld1q_u16(bit)));
+}
+#endif
+#endif
 static const int MAXV = 8;  // vertices per cofacet: dim_max + 2 <= MAXV
 #ifndef WITNESS_CAP
 #define WITNESS_CAP 32
@@ -889,17 +921,16 @@ struct Engine {
                             rank_t K) {
         int x = lo;
 #ifndef NO_SIMD
-        const __m128i vK = _mm_set1_epi32(K);
+        const vranks vK = vrank(K);
         for (; x + 8 <= hi; x += 8) {
-            const __m128i a0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x)), vK);
-            const __m128i a1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x + 4)), vK);
-            const __m128i b0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r1 + x)), vK);
-            const __m128i b1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r1 + x + 4)), vK);
-            const __m128i c0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r2 + x)), vK);
-            const __m128i c1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r2 + x + 4)), vK);
-            const __m128i m = _mm_or_si128(_mm_and_si128(_mm_and_si128(a0, b0), c0),
-                                           _mm_and_si128(_mm_and_si128(a1, b1), c1));
-            if (_mm_movemask_epi8(m)) return true;
+            const vmask a0 = vless(r0 + x, vK);
+            const vmask a1 = vless(r0 + x + 4, vK);
+            const vmask b0 = vless(r1 + x, vK);
+            const vmask b1 = vless(r1 + x + 4, vK);
+            const vmask c0 = vless(r2 + x, vK);
+            const vmask c1 = vless(r2 + x + 4, vK);
+            const vmask m = vor(vand(vand(a0, b0), c0), vand(vand(a1, b1), c1));
+            if (vany(m)) return true;
         }
 #endif
         for (; x < hi; ++x)
@@ -911,12 +942,12 @@ struct Engine {
     static inline bool any_rows(const rank_t* const* r, int m, int lo, int hi, rank_t K) {
         int x = lo;
 #ifndef NO_SIMD
-        const __m128i vK = _mm_set1_epi32(K);
+        const vranks vK = vrank(K);
         for (; x + 4 <= hi; x += 4) {
-            __m128i acc = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r[0] + x)), vK);
+            vmask acc = vless(r[0] + x, vK);
             for (int k = 1; k < m; ++k)
-                acc = _mm_and_si128(acc, _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r[k] + x)), vK));
-            if (_mm_movemask_epi8(acc)) return true;
+                acc = vand(acc, vless(r[k] + x, vK));
+            if (vany(acc)) return true;
         }
 #endif
         for (; x < hi; ++x) {
@@ -934,16 +965,16 @@ struct Engine {
         for (int k = 0; k < 8; ++k) m |= (r0[x + k] < K && r1[x + k] < K && r2[x + k] < K) << k;
         return m;
 #else
-        const __m128i vK = _mm_set1_epi32(K);
-        const __m128i a0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x)), vK);
-        const __m128i a1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x + 4)), vK);
-        const __m128i b0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r1 + x)), vK);
-        const __m128i b1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r1 + x + 4)), vK);
-        const __m128i c0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r2 + x)), vK);
-        const __m128i c1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r2 + x + 4)), vK);
-        const __m128i m0 = _mm_and_si128(c0, _mm_and_si128(a0, b0));
-        const __m128i m1 = _mm_and_si128(c1, _mm_and_si128(a1, b1));
-        return _mm_movemask_ps(_mm_castsi128_ps(m0)) | (_mm_movemask_ps(_mm_castsi128_ps(m1)) << 4);
+        const vranks vK = vrank(K);
+        const vmask a0 = vless(r0 + x, vK);
+        const vmask a1 = vless(r0 + x + 4, vK);
+        const vmask b0 = vless(r1 + x, vK);
+        const vmask b1 = vless(r1 + x + 4, vK);
+        const vmask c0 = vless(r2 + x, vK);
+        const vmask c1 = vless(r2 + x + 4, vK);
+        const vmask m0 = vand(c0, vand(a0, b0));
+        const vmask m1 = vand(c1, vand(a1, b1));
+        return vbits(m0, m1);
 #endif
     }
 
@@ -956,17 +987,17 @@ struct Engine {
             mask |= (r0[x + k] < K && r1[x + k] < K && r2[x + k] < K && r3[x + k] >= K) << k;
         return mask;
 #else
-        const __m128i vK = _mm_set1_epi32(K);
-        __m128i m[2];
+        const vranks vK = vrank(K);
+        vmask m[2];
         for (int h = 0; h < 2; ++h) {
             const int y = x + 4 * h;
-            const __m128i a = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + y)), vK);
-            const __m128i b = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r1 + y)), vK);
-            const __m128i c = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r2 + y)), vK);
-            const __m128i d = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r3 + y)), vK);
-            m[h] = _mm_andnot_si128(d, _mm_and_si128(_mm_and_si128(a, b), c));
+            const vmask a = vless(r0 + y, vK);
+            const vmask b = vless(r1 + y, vK);
+            const vmask c = vless(r2 + y, vK);
+            const vmask d = vless(r3 + y, vK);
+            m[h] = vand_not(vand(vand(a, b), c), d);
         }
-        return _mm_movemask_ps(_mm_castsi128_ps(m[0])) | (_mm_movemask_ps(_mm_castsi128_ps(m[1])) << 4);
+        return vbits(m[0], m[1]);
 #endif
     }
 
@@ -978,16 +1009,16 @@ struct Engine {
         for (int k = 0; k < 8; ++k) m |= (r0[x + k] < K && r1[x + k] < K && r2[x + k] >= K) << k;
         return m;
 #else
-        const __m128i vK = _mm_set1_epi32(K);
-        const __m128i a0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x)), vK);
-        const __m128i a1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r0 + x + 4)), vK);
-        const __m128i b0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r1 + x)), vK);
-        const __m128i b1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r1 + x + 4)), vK);
-        const __m128i c0 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r2 + x)), vK);
-        const __m128i c1 = _mm_cmplt_epi32(_mm_loadu_si128((const __m128i*)(r2 + x + 4)), vK);
-        const __m128i m0 = _mm_andnot_si128(c0, _mm_and_si128(a0, b0));
-        const __m128i m1 = _mm_andnot_si128(c1, _mm_and_si128(a1, b1));
-        return _mm_movemask_ps(_mm_castsi128_ps(m0)) | (_mm_movemask_ps(_mm_castsi128_ps(m1)) << 4);
+        const vranks vK = vrank(K);
+        const vmask a0 = vless(r0 + x, vK);
+        const vmask a1 = vless(r0 + x + 4, vK);
+        const vmask b0 = vless(r1 + x, vK);
+        const vmask b1 = vless(r1 + x + 4, vK);
+        const vmask c0 = vless(r2 + x, vK);
+        const vmask c1 = vless(r2 + x + 4, vK);
+        const vmask m0 = vand_not(vand(a0, b0), c0);
+        const vmask m1 = vand_not(vand(a1, b1), c1);
+        return vbits(m0, m1);
 #endif
     }
 
